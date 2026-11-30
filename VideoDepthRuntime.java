@@ -38,7 +38,7 @@ final class VideoDepthRuntime {
     private static boolean identityValid;
     private static int preparedId = -1;
     private static DepthEffects.PreparedVideo prepared;
-    private static volatile boolean staticPack;
+    private static volatile boolean staticPack, autoPackLoaded;
     private static final VideoAutoClient AUTO = new VideoAutoClient();
     private static final Runnable TICK = VideoDepthRuntime::tick;
     private static final class Config {
@@ -156,7 +156,7 @@ final class VideoDepthRuntime {
     }
     /** Pure display check, safe to call from a draw hook. Keyguard verified by scheduler. */
     static boolean drawable(View v) {
-        return displayEligible(v) && confirmedAt>0 && SystemClock.elapsedRealtime()-confirmedAt <= (staticPack?650:150);
+        return displayEligible(v) && confirmedAt>0 && SystemClock.elapsedRealtime()-confirmedAt <= (staticPack?650:250);
     }
     private static boolean displayEligible(View v) {
         Display d=v.getDisplay(); return enabled && v.isAttachedToWindow() && v.isShown()
@@ -210,7 +210,7 @@ final class VideoDepthRuntime {
                 DepthEffects.PreparedVideo result=null;
                 try {result=select(sample);} catch(Exception | LinkageError e) { workerStatus("VIDEO_SELECT_ERROR " + e.getClass().getSimpleName()); }
                 DepthEffects.PreparedVideo frame=result;
-                MAIN.post(() -> done(token,frame,frame==null?500:(staticPack?250:100)));
+                MAIN.post(() -> done(token,frame,frame==null?(autoPackLoaded?100:500):(staticPack?250:80)));
             });
         });
     }
@@ -234,6 +234,7 @@ final class VideoDepthRuntime {
         schedule(delay);
     }
     private static DepthEffects.PreparedVideo select(VideoPlaybackBridge.Sample sample) throws Exception {
+        autoPackLoaded=false;
         int mode=AUTO.mode(context);
         if(mode==2){workerStatus("VIDEO_AUTO_DISABLED");return null;}
         // Preserve the already validated manual pack for its exact source.
@@ -244,7 +245,7 @@ final class VideoDepthRuntime {
         }
         if(mode!=1)return null;
         DepthEffects.PreparedVideo auto=AUTO.select(context,sample,displayWidth(),displayHeight());
-        staticPack=AUTO.isStatic();
+        staticPack=AUTO.isStatic();autoPackLoaded=AUTO.hasPack();
         return auto;
     }
     private static DepthEffects.PreparedVideo selectLegacy(VideoPlaybackBridge.Sample sample) throws Exception {

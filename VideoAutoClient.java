@@ -18,6 +18,9 @@ final class VideoAutoClient {
     private VideoMaskPack pack;
     private DepthEffects.PreparedVideo prepared;
     private int id=-1;
+    private final java.util.LinkedHashMap<Integer,DepthEffects.PreparedVideo> preparedCache=new java.util.LinkedHashMap<>(8,0.75f,true);
+    private long cacheBytes;
+    boolean hasPack(){return pack!=null;}
     private void log(String s){if(!s.equals(status)){status=s;Log.i(TAG,s);}}
     int mode(Context c) {
         long now=SystemClock.elapsedRealtime();
@@ -31,7 +34,7 @@ final class VideoAutoClient {
     boolean isStatic(){return pack!=null&&pack.unique==1;}
     private void resetPack() {
         if(pack!=null)try{pack.close();}catch(IOException ignored){}
-        pack=null;packSha=null;prepared=null;id=-1;crop=null;
+        pack=null;packSha=null;prepared=null;id=-1;crop=null;preparedCache.clear();cacheBytes=0;
     }
     DepthEffects.PreparedVideo select(Context c,VideoPlaybackBridge.Sample sample,int dw,int dh)throws Exception {
         Rect mapped=VideoAutoGeometry.crop(sample.videoWidth(),sample.videoHeight(),dw,dh,sample.visibleSurface());
@@ -86,10 +89,26 @@ final class VideoAutoClient {
             }
         }
         if(pack==null||!sha.equals(packSha))return null;
-        int next=pack.maskAt(sample.positionMs());
+        int next=pack.maskNearestAt(sample.positionMs());
         if(next<0)return null;
-        if(next!=id||!mapped.equals(crop)){
-            prepared=DepthEffects.prepareVideo(pack.png(next),mapped);id=next;crop=new Rect(mapped);
+        if(!mapped.equals(crop)){
+            preparedCache.clear();cacheBytes=0;id=-1;prepared=null;crop=new Rect(mapped);
+        }
+        if(next!=id){
+            if(preparedCache.containsKey(next))prepared=preparedCache.get(next);
+            else{
+                prepared=DepthEffects.prepareVideo(pack.png(next),mapped);
+                long bytes=prepared==null?0:prepared.mask().getAllocationByteCount();
+                if(bytes<=12L*1024*1024){
+                    while(!preparedCache.isEmpty()&&(preparedCache.size()>=4||cacheBytes+bytes>12L*1024*1024)){
+                        var it=preparedCache.entrySet().iterator();var oldest=it.next();
+                        if(oldest.getValue()!=null)cacheBytes-=oldest.getValue().mask().getAllocationByteCount();
+                        it.remove();
+                    }
+                    preparedCache.put(next,prepared);cacheBytes+=bytes;
+                }
+            }
+            id=next;
         }
         if(SystemClock.elapsedRealtime()-sample.sampledAtMs()>500)return null;
         return prepared;

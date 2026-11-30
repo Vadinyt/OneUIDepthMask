@@ -57,6 +57,7 @@ final class VideoMaskPack implements Closeable {
         throw new IOException("Invalid " + key);
     }
     int maskAt(int ms) { int i = timeline.frameAtMs(ms); return i < 0 ? -1 : refs[i]; }
+    int maskNearestAt(int ms) { int i=timeline.nearestFrameAtMs(ms); return i<0?-1:refs[i]; }
     byte[] png(int id) throws IOException {
         if (id < 0 || id >= unique) throw new IOException("Invalid mask index");
         byte[] b = read("masks/" + id + ".png", MAX_PNG);

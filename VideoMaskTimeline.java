@@ -24,6 +24,13 @@ final class VideoMaskTimeline {
         int index = java.util.Arrays.binarySearch(pts, us);
         return index >= 0 ? index : -index - 2;
     }
+    // Auto-generated keyframes represent samples, not exact per-frame masks.
+    int nearestFrameAtMs(int positionMs) {
+        int i=frameAtMs(positionMs);
+        if(i<0||i+1>=pts.length)return i;
+        long us=positionMs*1000L;
+        return us-pts[i]>pts[i+1]-us?i+1:i;
+    }
     int count() { return pts.length; }
     long timestampUs(int index) { return pts[index]; }
 }

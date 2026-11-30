@@ -7,7 +7,7 @@ import argparse, subprocess
 
 EXPECTED='7580179633fb6942f689547d3805fd9241424b08'
 BASE='app/src/main/java/dev/denver/dressroomadvanced'
-NEW=('VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java')
+NEW=('VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java')
 
 def replace_once(text,old,new):
     if text.count(old)!=1: raise ValueError(f'Unexpected upstream anchor: {old[:100]!r} ({text.count(old)})')
@@ -124,6 +124,7 @@ def patch_panel(s):
                             setStatus(enabled ? "Video depth enabled. Apply wallpaper and lock the phone to detect." : "Video depth disabled.");
                         });
                         label("Samsung native video wallpapers only. Detection runs locally after applying the wallpaper. Preview does not show the generated video matte.", 12, false);
+                        VideoDepthProgressRow.attach(label("Last applied video: checking…", 12, false));
                         if (videoMode == 0) {
                             label("Existing manual masks still work. Enable automatic video depth for other videos.", 12, false);
                             action("Disable manual video depth", "").setOnClickListener(v -> {

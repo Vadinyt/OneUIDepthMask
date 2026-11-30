@@ -24,6 +24,8 @@ public final class VideoDepthBroker extends ContentProvider {
     private Context storage;
     private File directory;
     private String running;
+    private volatile int completed,total,detections,reused;
+    private volatile String generationState="idle";
     @Override public boolean onCreate() {
         storage=getContext().createDeviceProtectedStorageContext();
         directory=new File(storage.getFilesDir(),"video-depth-cache");
@@ -47,6 +49,20 @@ public final class VideoDepthBroker extends ContentProvider {
     }
     private static Bundle state(String status) {Bundle b=new Bundle();b.putString("status",status);return b;}
     @Override public synchronized Bundle call(String method,String arg,Bundle extras) {
+        if("progress".equals(method)) {
+            caller(EDITOR);
+            String latest=prefs().getString("latest","");
+            String state=mode()==2?"disabled":mode()==0?"manual":generationState;
+            if(mode()==1&&running==null&&latest.matches("[0-9a-f]{64}")) {
+                if(new File(directory,latest+".zip").isFile())state="ready";
+                else if(new File(directory,latest+".attempt").isFile())state="failed";
+                else state="waiting";
+            }
+            Bundle b=state(state);
+            b.putInt("completed",completed);b.putInt("total",total);
+            b.putInt("detections",detections);b.putInt("reused",reused);
+            return b;
+        }
         if("mode".equals(method)) {
             String[] names=getContext().getPackageManager().getPackagesForUid(Binder.getCallingUid());
             if(names==null || !(Arrays.asList(names).contains(EDITOR)||Arrays.asList(names).contains("com.android.systemui")))
@@ -60,6 +76,7 @@ public final class VideoDepthBroker extends ContentProvider {
                 if(value<1||value>2)throw new IllegalArgumentException("Invalid mode");
                 if(!prefs().edit().putInt("mode",value).commit()) return Bundle.EMPTY;
             } else if(running==null) {
+                generationState="waiting";completed=total=detections=reused=0;
                 File[] markers=directory.listFiles((d,n)->n.endsWith(".attempt"));
                 if(markers!=null)for(File marker:markers) marker.delete();
             }
@@ -74,6 +91,7 @@ public final class VideoDepthBroker extends ContentProvider {
         if(w<1||h<1||w>4096||h>4096||(long)w*h>4_194_304L)return state("unsupported_geometry");
         if(!directory.isDirectory()&&!directory.mkdirs())return state("storage_unavailable");
         File target=new File(directory,arg+".zip"), attempt=new File(directory,arg+".attempt");
+        if(!arg.equals(prefs().getString("latest","")))prefs().edit().putString("latest",arg).apply();
         if(target.isFile()) {
             try {
                 Bundle b=state("ready");
@@ -93,7 +111,7 @@ public final class VideoDepthBroker extends ContentProvider {
             if(!attempt.createNewFile()){fd.close();return state("failed_retry_in_editor");}
             ParcelFileDescriptor copy;
             try {copy=ParcelFileDescriptor.dup(fd.getFileDescriptor());}finally{fd.close();}
-            running=arg;
+            running=arg;completed=total=detections=reused=0;generationState="generating";
             work.execute(()->generate(arg,w,h,copy,target,attempt));
             return state("generating");
         }catch(IOException|RuntimeException e){try{fd.close();}catch(IOException ignored){}return state("submit_failed");}
@@ -122,8 +140,10 @@ public final class VideoDepthBroker extends ContentProvider {
             }
             if(temp.length()>MAX_PACK||!temp.renameTo(target))throw new IOException("Cache publish failed");
             attempt.delete(); trim(target);
-            Log.i(TAG,"VIDEO_AUTO_READY");
+            generationState="ready";
+            Log.i(TAG,"VIDEO_AUTO_READY detections="+detections+" reused="+reused);
         } catch(Exception|LinkageError e) {
+            generationState="failed";
             Log.w(TAG,"VIDEO_AUTO_FAILED "+e.getClass().getSimpleName()+": "+e.getMessage());
         } finally {
             media.delete();temp.delete();
@@ -166,24 +186,42 @@ public final class VideoDepthBroker extends ContentProvider {
                 if(t<durationMs*1000L)points.add(t);
             }while(extractor.advance());
             if(points.isEmpty())throw new IOException("No timestamps");
-            ArrayList<Long> selected=new ArrayList<>();long last=-250000;
-            for(long t:points)if(t-last>=250000){selected.add(t);last=t;}
+            ArrayList<Long> selected=VideoFramePolicy.select(points,250000);
             if(selected.isEmpty()||selected.size()>121)throw new IOException("Unsupported timeline");
+            int metadataW=Integer.parseInt(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
+            int metadataH=Integer.parseInt(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
+            if(metadataW!=w||metadataH!=h)throw new IOException("Decoder geometry differs");
+            float scale=Math.min(1f,720f/Math.max(w,h));
+            int iw=Math.max(1,Math.round(w*scale)),ih=Math.max(1,Math.round(h*scale));
+            completed=detections=reused=0;total=selected.size();
+            int[] reference=null;long referencePts=-1;int referenceIndex=-1;boolean referenceUseful=false;
             StringBuilder timeline=new StringBuilder();Map<String,Integer> seen=new HashMap<>();
             long bytes=0;int valid=0,frameIndex=0;
             try(ZipOutputStream zip=new ZipOutputStream(new FileOutputStream(out))) {
                 for(long pts:selected) {
                     if(mode()!=1)throw new InterruptedIOException("Video depth disabled");
-                    Bitmap frame=reader.getFrameAtTime(pts,MediaMetadataRetriever.OPTION_CLOSEST);
-                    Bitmap input=null,mask=null,full=null;
+                    Bitmap frame=null,input=null,mask=null,full=null;
                     try {
-                        if(frame==null||frame.getWidth()!=w||frame.getHeight()!=h)throw new IOException("Decoder geometry differs");
-                        float scale=Math.min(1f,720f/Math.max(w,h));
-                        input=Bitmap.createScaledBitmap(frame,Math.max(1,Math.round(w*scale)),Math.max(1,Math.round(h*scale)),true);
+                        frame=reader.getScaledFrameAtTime(pts,MediaMetadataRetriever.OPTION_CLOSEST,iw,ih);
+                        if(frame==null||frame.getWidth()!=iw||frame.getHeight()!=ih) {
+                            if(frame!=null)frame.recycle();
+                            frame=reader.getFrameAtTime(pts,MediaMetadataRetriever.OPTION_CLOSEST);
+                            if(frame==null||frame.getWidth()!=w||frame.getHeight()!=h)throw new IOException("Decoder geometry differs");
+                        }
+                        input=Bitmap.createScaledBitmap(frame,iw,ih,true);
                         if(input.getConfig()!=Bitmap.Config.ARGB_8888) {
                             Bitmap old=input;input=old.copy(Bitmap.Config.ARGB_8888,false);
                             if(old!=frame)old.recycle();
                         }
+                        if(input==null)throw new IOException("Decoder bitmap unavailable");
+                        int[] fingerprint=thumbnail(input);
+                        if(referenceUseful&&referenceIndex>=0&&VideoFramePolicy.reuse(reference,fingerprint,pts-referencePts)) {
+                            timeline.append(pts).append('\t').append(referenceIndex).append('\n');
+                            reused++;valid++;completed=++frameIndex;
+                            if(frameIndex%12==0)Log.i(TAG,"VIDEO_AUTO_PROGRESS "+frameIndex+"/"+selected.size());
+                            continue;
+                        }
+                        detections++;
                         mask=MaskAlpha.detect(detector,input,"video frame");
                         boolean useful=mask!=null&&!MaskAlpha.bounds(mask).isEmpty();
                         full=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);
@@ -194,7 +232,7 @@ public final class VideoDepthBroker extends ContentProvider {
                             int covered=0,total=0;
                             for(int y=0;y<h;y+=8)for(int x=0;x<w;x+=8){total++;if((full.getPixel(x,y)>>>24)>127)covered++;}
                             if(covered<total*0.98&&covered>total*0.005)valid++;
-                            else full.eraseColor(Color.TRANSPARENT);
+                            else {full.eraseColor(Color.TRANSPARENT);useful=false;}
                         }
                         byte[] png=MaskAlpha.encode(full);
                         if(png.length<33||png.length>VideoMaskPack.MAX_PNG||png[25]!=6)throw new IOException("Invalid alpha PNG");
@@ -202,7 +240,9 @@ public final class VideoDepthBroker extends ContentProvider {
                         Integer index=seen.get(digest);
                         if(index==null){index=seen.size();seen.put(digest,index);bytes+=png.length;if(bytes>MAX_PACK)throw new IOException("Mask budget exceeded");entry(zip,"masks/"+index+".png",png);}
                         timeline.append(pts).append('\t').append(index).append('\n');
-                        if(++frameIndex%12==0)Log.i(TAG,"VIDEO_AUTO_PROGRESS "+frameIndex+"/"+selected.size());
+                        reference=fingerprint;referencePts=pts;referenceIndex=index;referenceUseful=useful;
+                        completed=++frameIndex;
+                        if(frameIndex%12==0)Log.i(TAG,"VIDEO_AUTO_PROGRESS "+frameIndex+"/"+selected.size());
                     }finally {
                         if(full!=null)full.recycle();
                         if(mask!=null&&mask!=input&&mask!=frame)mask.recycle();
@@ -216,6 +256,12 @@ public final class VideoDepthBroker extends ContentProvider {
                 entry(zip,"timeline.tsv",timeline.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }
         }finally{extractor.release();reader.release();}
+    }
+    private static int[] thumbnail(Bitmap input) {
+        Bitmap small=Bitmap.createScaledBitmap(input,64,64,true);
+        try {
+            int[] pixels=new int[4096];small.getPixels(pixels,0,64,0,0,64,64);return pixels;
+        }finally{if(small!=input)small.recycle();}
     }
     private static void entry(ZipOutputStream z,String name,byte[] content)throws IOException {
         z.putNextEntry(new ZipEntry(name));z.write(content);z.closeEntry();
