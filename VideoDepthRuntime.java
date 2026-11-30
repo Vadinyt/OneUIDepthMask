@@ -38,7 +38,8 @@ final class VideoDepthRuntime {
     private static boolean identityValid;
     private static int preparedId = -1;
     private static DepthEffects.PreparedVideo prepared;
-    private static boolean staticPack;
+    private static volatile boolean staticPack;
+    private static final VideoAutoClient AUTO = new VideoAutoClient();
     private static final Runnable TICK = VideoDepthRuntime::tick;
     private static final class Config {
         final Rect crop, surface;
@@ -91,11 +92,11 @@ final class VideoDepthRuntime {
     private static void retryIfWaiting() {
         if (lockInteractive() && SystemClock.elapsedRealtime() < retryUntil) schedule(250);
     }
-    static int displayWidth() { return config == null ? 0 : config.displayWidth; }
-    static int displayHeight() { return config == null ? 0 : config.displayHeight; }
+    static int displayWidth() { return config == null ? 1080 : config.displayWidth; }
+    static int displayHeight() { return config == null ? 2340 : config.displayHeight; }
     static void watch(View v) {
         if (Looper.myLooper()!=Looper.getMainLooper()) { MAIN.post(() -> watch(v)); return; }
-        if (!"com.android.systemui".equals(Application.getProcessName())) return;
+        if (!"com.android.systemui".equals(Application.getProcessName()) || !VideoAutoGeometry.supportedDevice()) return;
         try { if (!DepthBinding.provider(v)) return; }
         catch (RuntimeException | LinkageError error) { return; }
         if (CLOCKS.add(v)) {
@@ -126,12 +127,11 @@ final class VideoDepthRuntime {
                 ok = true;
             } catch (Exception | LinkageError e) {
                 if(pack!=null) try {pack.close();}catch(IOException ignored){}
-                pack=null; Log.i(TAG,"VIDEO_DEPTH_DISABLED: "+e.getClass().getSimpleName());
+                pack=null; config=null; Log.i(TAG,"VIDEO_LEGACY_PACK_UNAVAILABLE: "+e.getClass().getSimpleName());
             }
             final boolean available = ok;
             MAIN.post(() -> {
                 loading=false; initialized=true;
-                if(!available) return;
                 try {
                     IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_ON);
                     filter.addAction(Intent.ACTION_SCREEN_OFF); filter.addAction(Intent.ACTION_USER_PRESENT);
@@ -140,8 +140,16 @@ final class VideoDepthRuntime {
                             if(Intent.ACTION_SCREEN_ON.equals(intent.getAction())) poke(150); else stop();
                         }
                     },filter,Context.RECEIVER_NOT_EXPORTED);
-                    enabled=true; poke(0);
-                    Log.i(TAG,"VIDEO_DEPTH_PACK_READY");
+                    enabled=true;
+                    try {
+                        context.getContentResolver().registerContentObserver(VideoDepthBroker.URI,false,
+                            new android.database.ContentObserver(MAIN) {
+                                @Override public void onChange(boolean selfChange) { poke(0); }
+                            });
+                    } catch (RuntimeException error) { Log.i(TAG,"VIDEO_AUTO_OBSERVER_UNAVAILABLE"); }
+                    poke(0);
+                    if (available) Log.i(TAG,"VIDEO_DEPTH_PACK_READY");
+                    Log.i(TAG,"VIDEO_AUTO_RUNTIME_READY");
                 } catch (RuntimeException e) { Log.w(TAG,"VIDEO_DEPTH_LIFECYCLE_UNAVAILABLE",e); }
             });
         });
@@ -169,13 +177,13 @@ final class VideoDepthRuntime {
     private static String compatibilityIssue(View v) {
         try {
             Display d = v.getDisplay();
-            if (d == null || config == null || d.getDisplayId() != Display.DEFAULT_DISPLAY)
+            if (d == null || d.getDisplayId() != Display.DEFAULT_DISPLAY)
                 return "VIDEO_WAIT_MAIN_DISPLAY";
             // CurrentWindowMetrics can be a clock window rather than the wallpaper display.
             Point real = new Point(); d.getRealSize(real);
-            if (real.x != config.displayWidth || real.y != config.displayHeight)
+            if (real.x != displayWidth() || real.y != displayHeight())
                 return "VIDEO_DISPLAY_MISMATCH actual=" + real.x + "x" + real.y
-                        + " expected=" + config.displayWidth + "x" + config.displayHeight;
+                        + " expected=" + displayWidth() + "x" + displayHeight();
             for (Class<?> c = v.getClass(); c != null; c = c.getSuperclass())
                 if ("com.samsung.android.uniform.widget.clock.AbsClockView".equals(c.getName()))
                     return DepthBlurHooks.ready(c.getClassLoader()) ? null : "VIDEO_WAIT_NATIVE_BLUR";
@@ -196,13 +204,13 @@ final class VideoDepthRuntime {
         bridge.request(MAIN, sample -> {
             if(token!=generation || !anyEligible()) {done(token,null,500); return;}
             if(sample==null) {status("VIDEO_WAIT_NATIVE_SAMPLE"); done(token,null,250); return;}
-            if(!sample.sourcePath().equals(lastSamplePath) || !config.surface.equals(sample.visibleSurface())) clear();
+            if(!sample.sourcePath().equals(lastSamplePath)) clear();
             lastSamplePath=sample.sourcePath();
             IO.execute(() -> {
                 DepthEffects.PreparedVideo result=null;
                 try {result=select(sample);} catch(Exception | LinkageError e) { workerStatus("VIDEO_SELECT_ERROR " + e.getClass().getSimpleName()); }
                 DepthEffects.PreparedVideo frame=result;
-                MAIN.post(() -> done(token,frame,staticPack?250:33));
+                MAIN.post(() -> done(token,frame,frame==null?500:(staticPack?250:100)));
             });
         });
     }
@@ -226,6 +234,20 @@ final class VideoDepthRuntime {
         schedule(delay);
     }
     private static DepthEffects.PreparedVideo select(VideoPlaybackBridge.Sample sample) throws Exception {
+        int mode=AUTO.mode(context);
+        if(mode==2){workerStatus("VIDEO_AUTO_DISABLED");return null;}
+        // Preserve the already validated manual pack for its exact source.
+        if(pack!=null&&config!=null) {
+            staticPack=pack.unique==1;
+            DepthEffects.PreparedVideo legacy=selectLegacy(sample);
+            if(legacy!=null)return legacy;
+        }
+        if(mode!=1)return null;
+        DepthEffects.PreparedVideo auto=AUTO.select(context,sample,displayWidth(),displayHeight());
+        staticPack=AUTO.isStatic();
+        return auto;
+    }
+    private static DepthEffects.PreparedVideo selectLegacy(VideoPlaybackBridge.Sample sample) throws Exception {
         if(sample.videoWidth()!=pack.width || sample.videoHeight()!=pack.height || !config.surface.equals(sample.visibleSurface())) {
             workerStatus("VIDEO_SOURCE_GEOMETRY_MISMATCH source=" + sample.videoWidth() + "x" + sample.videoHeight() + " surface=" + sample.visibleSurface());
             return null;

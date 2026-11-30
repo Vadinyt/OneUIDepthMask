@@ -7,7 +7,7 @@ import argparse, subprocess
 
 EXPECTED='7580179633fb6942f689547d3805fd9241424b08'
 BASE='app/src/main/java/dev/denver/dressroomadvanced'
-NEW=('VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java')
+NEW=('VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java')
 
 def replace_once(text,old,new):
     if text.count(old)!=1: raise ValueError(f'Unexpected upstream anchor: {old[:100]!r} ({text.count(old)})')
@@ -111,11 +111,49 @@ def patch_depth(s):
         Entry(byte[] png, Bitmap mask) {''')
     return s
 
+def patch_panel(s):
+    old='''                boolean imageAvailable = module.depthImageAvailable();
+                toggle(
+                        "Clock behind subject",'''
+    new='''                boolean imageAvailable = module.depthImageAvailable();
+                if (!imageAvailable && VideoAutoGeometry.supportedDevice()) {
+                    try {
+                        int videoMode = VideoDepthBroker.readMode(context);
+                        toggle("Clock behind subject (video)", videoMode == 1, true, enabled -> {
+                            VideoDepthBroker.setMode(context, enabled ? 1 : 2);
+                            setStatus(enabled ? "Video depth enabled. Apply wallpaper and lock the phone to detect." : "Video depth disabled.");
+                        });
+                        label("Samsung native video wallpapers only. Detection runs locally after applying the wallpaper. Preview does not show the generated video matte.", 12, false);
+                        if (videoMode == 0) {
+                            label("Existing manual masks still work. Enable automatic video depth for other videos.", 12, false);
+                            action("Disable manual video depth", "").setOnClickListener(v -> {
+                                try { VideoDepthBroker.setMode(context, 2); refresh(); }
+                                catch (Exception e) { error(e); }
+                            });
+                        }
+                        action("Retry video subject detection", "").setOnClickListener(v -> {
+                            try {
+                                context.getContentResolver().call(VideoDepthBroker.URI, "retry", null, null);
+                                setStatus("Retry requested. Lock the phone with the applied video.");
+                            } catch (Exception e) { error(e); }
+                        });
+                    } catch (Exception | LinkageError unavailable) {
+                        label("Video depth worker unavailable: " + unavailable.getClass().getSimpleName(), 12, false);
+                    }
+                } else {
+                toggle(
+                        "Clock behind subject",'''
+    s=replace_once(s,old,new)
+    return replace_once(s,'''            }
+            section("Typography");''','''                }
+            }
+            section("Typography");''')
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('checkout');p.add_argument('--write',action='store_true');a=p.parse_args();root=Path(a.checkout).resolve()
     def git(*args):return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
     if git('rev-parse','HEAD')!=EXPECTED:raise SystemExit('Wrong upstream revision; no files modified.')
-    base=root/BASE; edits={base/'DressroomModule.java':patch_module,base/'clock/RuntimeClockHooks.java':patch_runtime,base/'depth/DepthEffects.java':patch_depth}; new={base/'depth'/f:Path(__file__).with_name(f) for f in NEW}
+    base=root/BASE; edits={base/'DressroomModule.java':patch_module,base/'clock/RuntimeClockHooks.java':patch_runtime,base/'depth/DepthEffects.java':patch_depth,base/'clock/NativeClockPanel.java':patch_panel}; new={base/'depth'/f:Path(__file__).with_name(f) for f in NEW}
     if any(f.exists() for f in new) or git('status','--porcelain','--',*[str(x.relative_to(root)) for x in [*edits,*new]]):raise SystemExit('Dirty target or patch already applied; no files modified.')
     old={f:f.read_text() for f in edits}; updated={f:edits[f](s) for f,s in old.items()}; additions={f:src.read_text() for f,src in new.items()}
     for f in [*updated,*additions]: print(f.relative_to(root))
