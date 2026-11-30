@@ -1,0 +1,82 @@
+name: OneUIDepthMask diagnostic build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Checkout patch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Checkout original Dressroom Advanced
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: BlueOutside/Dressroom-Advanced
+          ref: 7580179633fb6942f689547d3805fd9241424b08
+          path: upstream
+          persist-credentials: false
+      - name: Select JDK and Android SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:JAVA_HOME = $env:JAVA_HOME_17_X64
+          if (-not $env:JAVA_HOME) { throw 'JDK 17 unavailable' }
+          "JAVA_HOME=$env:JAVA_HOME" >> $env:GITHUB_ENV
+          "$env:JAVA_HOME/bin" >> $env:GITHUB_PATH
+          $manager = Get-ChildItem "$env:ANDROID_HOME/cmdline-tools" -Recurse -Filter sdkmanager.bat | Select-Object -First 1
+          if (-not $manager) { throw 'sdkmanager missing' }
+          & $manager.FullName 'platforms;android-36' 'build-tools;36.0.0'
+          if ($LASTEXITCODE -ne 0) { throw 'SDK installation failed' }
+      - name: Verify mask tools and Java timeline
+        shell: pwsh
+        run: |
+          python -m pip install Pillow
+          if ($LASTEXITCODE -ne 0) { throw 'Pillow install failed' }
+          python tests/test_pack.py
+          if ($LASTEXITCODE -ne 0) { throw 'Mask generation tests failed' }
+          javac --release 17 -d .testclasses VideoMaskTimeline.java VideoMaskPack.java tests/TimelineTest.java tests/MaskPackTest.java
+          if ($LASTEXITCODE -ne 0) { throw 'JVM compilation failed' }
+          java -cp .testclasses dev.denver.dressroomadvanced.TimelineTest
+          if ($LASTEXITCODE -ne 0) { throw 'Timeline test failed' }
+      - name: Apply pinned source patch
+        shell: pwsh
+        run: |
+          python prepare_build.py upstream
+          if ($LASTEXITCODE -ne 0) { throw 'Patch failed' }
+          git -C upstream diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'Patch whitespace checks failed' }
+      - name: Compile Android APK
+        shell: pwsh
+        run: |
+          & ./upstream/build-local.ps1 -Sdk $env:ANDROID_HOME -Unsigned
+      - name: Sign ephemeral diagnostic APK and verify certificate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $apk = Get-Item upstream/artifacts/current/*-unsigned.apk
+          $key = Join-Path $env:RUNNER_TEMP 'oneui-probe.jks'
+          $signer = Join-Path $env:ANDROID_HOME 'build-tools/36.0.0/apksigner.bat'
+          New-Item -ItemType Directory -Force output | Out-Null
+          keytool -genkeypair -keystore $key -storepass android -keypass android -alias alpha -keyalg RSA -keysize 3072 -validity 3650 -dname 'CN=OneUIDepthMask Diagnostic'
+          if ($LASTEXITCODE -ne 0) { throw 'Test key generation failed' }
+          & $signer sign --ks $key --ks-key-alias alpha --ks-pass pass:android --key-pass pass:android --out output/OneUIDepthMask-v0.3.1-probe.apk $apk.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Signing failed' }
+          & $signer verify --verbose --print-certs output/OneUIDepthMask-v0.3.1-probe.apk
+          if ($LASTEXITCODE -ne 0) { throw 'APK verification failed' }
+          Get-FileHash output/OneUIDepthMask-v0.3.1-probe.apk -Algorithm SHA256 | Format-List | Out-File output/SHA256.txt
+          Copy-Item upstream/LICENSE output/UPSTREAM-LICENSE.txt
+          Copy-Item BUILD.md output/BUILD.md
+          Compress-Archive -Path upstream/app,upstream/scripts,upstream/build.gradle.kts,upstream/settings.gradle.kts,upstream/build-local.ps1,upstream/LICENSE -DestinationPath output/corresponding-source.zip
+      - name: Upload diagnostic APK and corresponding source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: OneUIDepthMask-v0.3.1-diagnostic
+          path: output/
+          if-no-files-found: error
+          retention-days: 7

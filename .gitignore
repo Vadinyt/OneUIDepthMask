@@ -1,0 +1,8 @@
+upstream/
+output/
+.testclasses/
+__pycache__/
+*.pyc
+*.jks
+*.keystore
+*.apk
