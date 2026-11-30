@@ -68,6 +68,7 @@ final class VideoPlaybackBridge {
         surfaceRect = method(e, "getVisibleRectOfSurface", Rect.class);
     }
     static synchronized void install(DressroomModule module, ClassLoader loader) {
+        if (!"com.android.systemui".equals(android.app.Application.getProcessName())) return;
         if (INSTALLED.containsKey(loader)) return;
         if (!"SM-S916B".equals(android.os.Build.MODEL)
                 || android.os.Build.VERSION.SDK_INT != 37
@@ -112,6 +113,7 @@ final class VideoPlaybackBridge {
     private void probeVisibilityChanged() {
         PROBE_MAIN.post(() -> {
             long token = ++probeGeneration;
+            VideoDepthRuntime.nativeVisibilityChanged(uniqueVisible() != null);
             if (uniqueVisible() != null && !probeSucceeded && !VideoDepthRuntime.renderEnabled())
                 PROBE_MAIN.postDelayed(() -> probe(token, 0), 350);
         });

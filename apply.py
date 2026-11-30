@@ -86,6 +86,9 @@ def patch_depth(s):
     s=replace_once(s,'    private static Entry inheritedSubject(View view) {\n        for (View current = view; current != null; ) {\n            Entry entry = entries.get(current);','    private static Entry inheritedSubject(View view) {\n        for (View current = view; current != null; ) {\n            Entry entry = renderEntry(current);')
     s=replace_once(s,'return mediaSuspended(view)\n                || entry.runtimeMotion', 'return mediaSuspended(view)\n                || (entry.video && !VideoDepthRuntime.drawable(view))\n                || entry.runtimeMotion')
     s=replace_once(s,'        float width = screenWidth * entry.previewScale;', '''        if (entry.video) {
+            screenWidth = VideoDepthRuntime.displayWidth();
+            screenHeight = VideoDepthRuntime.displayHeight();
+            if (screenWidth <= 0 || screenHeight <= 0) return null;
             Matrix exact = new Matrix();
             exact.setRectToRect(new RectF(0, 0, entry.mask.getWidth(), entry.mask.getHeight()),
                     new RectF(-hostX, -hostY, screenWidth - hostX, screenHeight - hostY),

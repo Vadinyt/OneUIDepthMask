@@ -4,6 +4,7 @@ import android.app.Application;
 import android.app.KeyguardManager;
 import android.content.*;
 import android.graphics.Rect;
+import android.graphics.Point;
 import android.os.*;
 import android.util.Log;
 import android.view.Display;
@@ -24,7 +25,10 @@ final class VideoDepthRuntime {
     private static Context context;
     private static boolean initialized, loading, enabled, inFlight;
     private static long generation;
-    private static long confirmedAt;
+    private static long confirmedAt, retryUntil;
+    private static long nextHashAttempt;
+    private static String lastStatus = "", lastWorkerStatus = "";
+    private static boolean applied;
     private static String lastSamplePath;
     // Worker-owned after initial load. Configuration is immutable until SystemUI restart.
     private static Config config;
@@ -60,6 +64,35 @@ final class VideoDepthRuntime {
     }
     private VideoDepthRuntime() {}
     static boolean renderEnabled() { return enabled || loading; }
+    private static void status(String message) {
+        if (!message.equals(lastStatus)) { lastStatus = message; Log.i(TAG, message); }
+    }
+    private static void workerStatus(String message) {
+        if (!message.equals(lastWorkerStatus)) { lastWorkerStatus = message; Log.i(TAG, message); }
+    }
+    // Called on the main looper from the actual Samsung video visibility hook.
+    static void nativeVisibilityChanged(boolean visible) {
+        if (!enabled) return;
+        if (visible) poke(100); else stop();
+    }
+    private static void poke(long delay) {
+        if (!enabled) return;
+        retryUntil = SystemClock.elapsedRealtime() + 10_000;
+        schedule(delay);
+    }
+    private static boolean lockInteractive() {
+        if (!enabled || context == null) return false;
+        try {
+            PowerManager pm = context.getSystemService(PowerManager.class);
+            KeyguardManager km = context.getSystemService(KeyguardManager.class);
+            return pm != null && km != null && pm.isInteractive() && km.isKeyguardLocked();
+        } catch (RuntimeException error) { return false; }
+    }
+    private static void retryIfWaiting() {
+        if (lockInteractive() && SystemClock.elapsedRealtime() < retryUntil) schedule(250);
+    }
+    static int displayWidth() { return config == null ? 0 : config.displayWidth; }
+    static int displayHeight() { return config == null ? 0 : config.displayHeight; }
     static void watch(View v) {
         if (Looper.myLooper()!=Looper.getMainLooper()) { MAIN.post(() -> watch(v)); return; }
         if (!"com.android.systemui".equals(Application.getProcessName())) return;
@@ -67,15 +100,16 @@ final class VideoDepthRuntime {
         catch (RuntimeException | LinkageError error) { return; }
         if (CLOCKS.add(v)) {
             v.addOnLayoutChangeListener((view,l,t,r,b,ol,ot,or,ob) -> {
-                if (l!=ol || t!=ot || r!=or || b!=ob) schedule(0);
+                if (l!=ol || t!=ot || r!=or || b!=ob) poke(0);
             });
+            Log.i(TAG, "VIDEO_CLOCK_WATCH " + v.getClass().getSimpleName());
             v.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-                @Override public void onViewAttachedToWindow(View view) { schedule(0); }
-                @Override public void onViewDetachedFromWindow(View view) { DepthEffects.clearVideo(view); if(!anyEligible()) stop(); }
+                @Override public void onViewAttachedToWindow(View view) { poke(0); }
+                @Override public void onViewDetachedFromWindow(View view) { DepthEffects.clearVideo(view); if(!anyEligible()) { clear(); retryIfWaiting(); } }
             });
         }
         if (!initialized && !loading) initialize(v.getContext());
-        else schedule(0);
+        else if (!applied) poke(0);
     }
     private static void initialize(Context host) {
         loading = true;
@@ -103,10 +137,10 @@ final class VideoDepthRuntime {
                     filter.addAction(Intent.ACTION_SCREEN_OFF); filter.addAction(Intent.ACTION_USER_PRESENT);
                     context.registerReceiver(new BroadcastReceiver() {
                         @Override public void onReceive(Context c,Intent intent) {
-                            if(Intent.ACTION_SCREEN_ON.equals(intent.getAction())) schedule(150); else stop();
+                            if(Intent.ACTION_SCREEN_ON.equals(intent.getAction())) poke(150); else stop();
                         }
                     },filter,Context.RECEIVER_NOT_EXPORTED);
-                    enabled=true; schedule(0);
+                    enabled=true; poke(0);
                     Log.i(TAG,"VIDEO_DEPTH_PACK_READY");
                 } catch (RuntimeException e) { Log.w(TAG,"VIDEO_DEPTH_LIFECYCLE_UNAVAILABLE",e); }
             });
@@ -121,46 +155,52 @@ final class VideoDepthRuntime {
                 && d!=null && d.getState()==Display.STATE_ON && v.getWindowVisibility()==View.VISIBLE;
     }
     private static boolean anyEligible() {
-        if(!enabled || context==null) return false;
-        try {
-            PowerManager pm=context.getSystemService(PowerManager.class);
-            KeyguardManager km=context.getSystemService(KeyguardManager.class);
-            if(pm==null || km==null || !pm.isInteractive() || !km.isKeyguardLocked()) return false;
-            for(View v: CLOCKS) if(displayEligible(v) && compatible(v)) return true;
-        } catch(RuntimeException ignored){}
+        if (!lockInteractive()) { status("VIDEO_WAIT_LOCK_INTERACTIVE"); return false; }
+        String reason = "VIDEO_WAIT_CLOCK_VISIBLE";
+        for (View v : CLOCKS) {
+            if (!displayEligible(v)) continue;
+            reason = compatibilityIssue(v);
+            if (reason == null) return true;
+        }
+        status(reason);
         return false;
     }
-    private static boolean compatible(View v) {
+    private static boolean compatible(View v) { return compatibilityIssue(v) == null; }
+    private static String compatibilityIssue(View v) {
         try {
-            WindowManager wm=v.getContext().getSystemService(WindowManager.class);
-            if(wm==null || config==null) return false;
-            Rect b=wm.getCurrentWindowMetrics().getBounds();
-            if (b.width()!=config.displayWidth || b.height()!=config.displayHeight) return false;
-            for(Class<?> c=v.getClass();c!=null;c=c.getSuperclass())
-                if("com.samsung.android.uniform.widget.clock.AbsClockView".equals(c.getName()))
-                    return DepthBlurHooks.ready(c.getClassLoader());
-        } catch(Exception | LinkageError ignored){}
-        return false;
+            Display d = v.getDisplay();
+            if (d == null || config == null || d.getDisplayId() != Display.DEFAULT_DISPLAY)
+                return "VIDEO_WAIT_MAIN_DISPLAY";
+            // CurrentWindowMetrics can be a clock window rather than the wallpaper display.
+            Point real = new Point(); d.getRealSize(real);
+            if (real.x != config.displayWidth || real.y != config.displayHeight)
+                return "VIDEO_DISPLAY_MISMATCH actual=" + real.x + "x" + real.y
+                        + " expected=" + config.displayWidth + "x" + config.displayHeight;
+            for (Class<?> c = v.getClass(); c != null; c = c.getSuperclass())
+                if ("com.samsung.android.uniform.widget.clock.AbsClockView".equals(c.getName()))
+                    return DepthBlurHooks.ready(c.getClassLoader()) ? null : "VIDEO_WAIT_NATIVE_BLUR";
+        } catch (Exception | LinkageError error) { return "VIDEO_CLOCK_CHECK_ERROR " + error.getClass().getSimpleName(); }
+        return "VIDEO_CLOCK_PROVIDER_UNSUPPORTED";
     }
     private static void schedule(long ms) {
         if(!enabled || inFlight) return;
         MAIN.removeCallbacks(TICK); MAIN.postDelayed(TICK,ms);
     }
-    private static void clear() { confirmedAt=0; for(View v:new ArrayList<>(CLOCKS)) DepthEffects.clearVideo(v); }
-    private static void stop() { generation++; MAIN.removeCallbacks(TICK); clear(); }
+    private static void clear() { confirmedAt=0; applied=false; for(View v:new ArrayList<>(CLOCKS)) DepthEffects.clearVideo(v); }
+    private static void stop() { generation++; retryUntil=0; MAIN.removeCallbacks(TICK); clear(); }
     private static void tick() {
-        if(!anyEligible()) {clear(); return;}
+        if(!anyEligible()) {clear(); retryIfWaiting(); return;}
         VideoPlaybackBridge bridge=VideoPlaybackBridge.activeBridge();
-        if(bridge==null) {clear(); schedule(500); return;}
+        if(bridge==null) {status("VIDEO_WAIT_BRIDGE"); clear(); schedule(500); return;}
         inFlight=true; long token=generation;
         bridge.request(MAIN, sample -> {
             if(token!=generation || !anyEligible()) {done(token,null,500); return;}
-            if(sample==null) {done(token,null,250); return;}
+            if(sample==null) {status("VIDEO_WAIT_NATIVE_SAMPLE"); done(token,null,250); return;}
             if(!sample.sourcePath().equals(lastSamplePath) || !config.surface.equals(sample.visibleSurface())) clear();
             lastSamplePath=sample.sourcePath();
             IO.execute(() -> {
                 DepthEffects.PreparedVideo result=null;
-                try {result=select(sample);} catch(Exception | LinkageError e) { /* fail closed */ }
+                try {result=select(sample);} catch(Exception | LinkageError e) { workerStatus("VIDEO_SELECT_ERROR " + e.getClass().getSimpleName()); }
                 DepthEffects.PreparedVideo frame=result;
                 MAIN.post(() -> done(token,frame,staticPack?250:33));
             });
@@ -168,31 +208,57 @@ final class VideoDepthRuntime {
     }
     private static void done(long token,DepthEffects.PreparedVideo frame,long delay) {
         inFlight=false;
-        if(token!=generation || !anyEligible()) {clear(); if(anyEligible()) schedule(0); return;}
+        if(token!=generation || !anyEligible()) {clear(); if(anyEligible()) schedule(0); else retryIfWaiting(); return;}
         if(frame==null) clear();
         else {
             confirmedAt=SystemClock.elapsedRealtime();
-            for(View v:new ArrayList<>(CLOCKS)) {
-                if(displayEligible(v) && compatible(v)) DepthEffects.applyVideo(v,frame); else DepthEffects.clearVideo(v);
+            try {
+                for(View v:new ArrayList<>(CLOCKS)) {
+                    if(displayEligible(v) && compatible(v)) DepthEffects.applyVideo(v,frame); else DepthEffects.clearVideo(v);
+                }
+                if (!applied) status("VIDEO_DEPTH_APPLIED");
+                applied=true;
+            } catch (RuntimeException | LinkageError error) {
+                status("VIDEO_RENDER_ERROR " + error.getClass().getSimpleName());
+                clear();
             }
         }
         schedule(delay);
     }
     private static DepthEffects.PreparedVideo select(VideoPlaybackBridge.Sample sample) throws Exception {
-        if(sample.videoWidth()!=pack.width || sample.videoHeight()!=pack.height || !config.surface.equals(sample.visibleSurface())) return null;
+        if(sample.videoWidth()!=pack.width || sample.videoHeight()!=pack.height || !config.surface.equals(sample.visibleSurface())) {
+            workerStatus("VIDEO_SOURCE_GEOMETRY_MISMATCH source=" + sample.videoWidth() + "x" + sample.videoHeight() + " surface=" + sample.visibleSurface());
+            return null;
+        }
         File media=new File(sample.sourcePath()); long length=media.length(), modified=media.lastModified();
         if(!sample.sourcePath().equals(verifiedPath) || length!=verifiedLength || modified!=verifiedModified) {
-            identityValid=false; verifiedPath=sample.sourcePath(); verifiedLength=length; verifiedModified=modified;
-            identityValid=pack.sha256.equals(VideoMaskPack.hash(media)) && media.length()==length && media.lastModified()==modified;
+            identityValid=false; verifiedPath=sample.sourcePath(); verifiedLength=length; verifiedModified=modified; nextHashAttempt=0;
+        }
+        if(!identityValid && SystemClock.elapsedRealtime() >= nextHashAttempt) {
+            nextHashAttempt = SystemClock.elapsedRealtime() + 5000;
+            try {
+                String actual = VideoMaskPack.hash(media);
+                if (media.length()!=length || media.lastModified()!=modified) {
+                    workerStatus("VIDEO_SOURCE_CHANGED"); return null;
+                }
+                identityValid=pack.sha256.equals(actual);
+                if (!identityValid) {
+                    workerStatus("VIDEO_SOURCE_HASH_MISMATCH sha256=" + actual);
+                    nextHashAttempt=Long.MAX_VALUE;
+                } else workerStatus("VIDEO_SOURCE_HASH_OK");
+            } catch (Exception error) {
+                workerStatus("VIDEO_SOURCE_UNREADABLE " + error.getClass().getSimpleName());
+                return null;
+            }
         }
         if(!identityValid) return null;
-        int id=pack.maskAt(sample.positionMs()); if(id<0) return null;
+        int id=pack.maskAt(sample.positionMs()); if(id<0) {workerStatus("VIDEO_FRAME_OUTSIDE_TIMELINE"); return null;}
         if(id!=preparedId || prepared==null) {
             DepthEffects.PreparedVideo next=DepthEffects.prepareVideo(pack.png(id),config.crop);
-            if(next==null) return null;
+            if(next==null) {workerStatus("VIDEO_MASK_PREPARE_FAILED"); return null;}
             prepared=next; preparedId=id;
         }
-        if(SystemClock.elapsedRealtime()-sample.sampledAtMs()>(staticPack?500:100)) return null;
-        return prepared;
+        if(SystemClock.elapsedRealtime()-sample.sampledAtMs()>(staticPack?500:100)) {workerStatus("VIDEO_SAMPLE_STALE"); return null;}
+        workerStatus("VIDEO_MASK_SELECTED"); return prepared;
     }
 }

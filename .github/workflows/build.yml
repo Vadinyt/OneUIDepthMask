@@ -55,28 +55,39 @@ jobs:
         shell: pwsh
         run: |
           & ./upstream/build-local.ps1 -Sdk $env:ANDROID_HOME -Unsigned
-      - name: Sign ephemeral diagnostic APK and verify certificate
+      - name: Sign diagnostic APK with persistent development key
         shell: pwsh
+        env:
+          ONEUIDEPTH_SIGNING: ${{ secrets.ONEUIDEPTH_SIGNING }}
         run: |
           $ErrorActionPreference = 'Stop'
           $apk = Get-Item upstream/artifacts/current/*-unsigned.apk
-          $key = Join-Path $env:RUNNER_TEMP 'oneui-probe.jks'
+          $key = Join-Path $env:RUNNER_TEMP 'oneui-sign.p12'
           $signer = Join-Path $env:ANDROID_HOME 'build-tools/36.0.0/apksigner.bat'
           New-Item -ItemType Directory -Force output | Out-Null
-          keytool -genkeypair -keystore $key -storepass android -keypass android -alias alpha -keyalg RSA -keysize 3072 -validity 3650 -dname 'CN=OneUIDepthMask Diagnostic'
-          if ($LASTEXITCODE -ne 0) { throw 'Test key generation failed' }
-          & $signer sign --ks $key --ks-key-alias alpha --ks-pass pass:android --key-pass pass:android --out output/OneUIDepthMask-v0.3.1-probe.apk $apk.FullName
-          if ($LASTEXITCODE -ne 0) { throw 'Signing failed' }
-          & $signer verify --verbose --print-certs output/OneUIDepthMask-v0.3.1-probe.apk
+          if (-not $env:ONEUIDEPTH_SIGNING) { throw 'Persistent signing secret unavailable' }
+          $signing = $env:ONEUIDEPTH_SIGNING | ConvertFrom-Json
+          $env:ONEUIDEPTH_KEY_PASSWORD = $signing.password
+          Write-Host "::add-mask::$env:ONEUIDEPTH_KEY_PASSWORD"
+          [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($signing.keystore))
+          try {
+            & $signer sign --ks $key --ks-type PKCS12 --ks-key-alias oneuidepth --ks-pass env:ONEUIDEPTH_KEY_PASSWORD --key-pass env:ONEUIDEPTH_KEY_PASSWORD --out output/OneUIDepthMask-v0.3.2-probe.apk $apk.FullName
+            if ($LASTEXITCODE -ne 0) { throw 'Signing failed' }
+          } finally {
+            Remove-Item $key -Force
+            Remove-Item Env:ONEUIDEPTH_KEY_PASSWORD
+            Remove-Item Env:ONEUIDEPTH_SIGNING
+          }
+          & $signer verify --verbose --print-certs output/OneUIDepthMask-v0.3.2-probe.apk
           if ($LASTEXITCODE -ne 0) { throw 'APK verification failed' }
-          Get-FileHash output/OneUIDepthMask-v0.3.1-probe.apk -Algorithm SHA256 | Format-List | Out-File output/SHA256.txt
+          Get-FileHash output/OneUIDepthMask-v0.3.2-probe.apk -Algorithm SHA256 | Format-List | Out-File output/SHA256.txt
           Copy-Item upstream/LICENSE output/UPSTREAM-LICENSE.txt
           Copy-Item BUILD.md output/BUILD.md
           Compress-Archive -Path upstream/app,upstream/scripts,upstream/build.gradle.kts,upstream/settings.gradle.kts,upstream/build-local.ps1,upstream/LICENSE -DestinationPath output/corresponding-source.zip
       - name: Upload diagnostic APK and corresponding source
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: OneUIDepthMask-v0.3.1-diagnostic
+          name: OneUIDepthMask-v0.3.2-diagnostic
           path: output/
           if-no-files-found: error
           retention-days: 7
