@@ -156,16 +156,16 @@ def main():
     if git('rev-parse','HEAD')!=EXPECTED:raise SystemExit('Wrong upstream revision; no files modified.')
     base=root/BASE; edits={base/'DressroomModule.java':patch_module,base/'clock/RuntimeClockHooks.java':patch_runtime,base/'depth/DepthEffects.java':patch_depth,base/'clock/NativeClockPanel.java':patch_panel}; new={base/'depth'/f:Path(__file__).with_name(f) for f in NEW}
     if any(f.exists() for f in new) or git('status','--porcelain','--',*[str(x.relative_to(root)) for x in [*edits,*new]]):raise SystemExit('Dirty target or patch already applied; no files modified.')
-    old={f:f.read_text() for f in edits}; updated={f:edits[f](s) for f,s in old.items()}; additions={f:src.read_text() for f,src in new.items()}
+    old={f:f.read_text(encoding='utf-8') for f in edits}; updated={f:edits[f](s) for f,s in old.items()}; additions={f:src.read_text(encoding='utf-8') for f,src in new.items()}
     for f in [*updated,*additions]: print(f.relative_to(root))
     if not a.write: print('Dry-run passed. Nothing written.');return
     created=[]
     try:
         for f,s in additions.items():
-            with f.open('x') as out:created.append(f);out.write(s)
-        for f,s in updated.items():f.write_text(s)
+            with f.open('x',encoding='utf-8') as out:created.append(f);out.write(s)
+        for f,s in updated.items():f.write_text(s,encoding='utf-8')
     except BaseException:
-        for f,s in old.items():f.write_text(s)
+        for f,s in old.items():f.write_text(s,encoding='utf-8')
         for f in created:f.unlink(missing_ok=True)
         raise
     print('Applied guarded v0.3 source patch. Runtime stays disabled without explicit calibration.')
