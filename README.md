@@ -1,41 +1,151 @@
-> v0.3.1: see [BUILD.md](BUILD.md) for CI and diagnostic changes. The following v0.3.0 technical notes are historical. The personal mask pack, timeline and MP4 are intentionally not included in this repository-ready bundle.
+<div align="center">
 
-# OneUIDepthMask v0.3.0 — experimental source patch
+# OneUIDepthMask
 
-Target: Samsung SM-S916B / Android SDK 37 / firmware S916BXXUAGZIF. Exact upstream revision: BlueOutside/Dressroom-Advanced `7580179633fb6942f689547d3805fd9241424b08`. This is a source patch, NOT an APK or a complete ready-to-install module. The runtime defaults to disabled. Do not install on a daily driver until the Android build, native engine and exact geometry have been verified.
+**Native video wallpaper depth for Samsung One UI**
 
-## What is new
-- `VideoMaskPack.java`: bounded ZIP reader, strict presentation-time indexing, source hash validation, PNG geometry and RGBA checks. `make_pack.py` builds a deduplicated pack from real alpha mattes and an exact source timeline (one mask per frame or an explicit mapping). Requires Pillow; it does not perform general AI segmentation.
-- `9725-mask.png` and `9725-maskpack.zip`: manually seeded, GrabCut-refined silhouette from the first frame of the supplied 576×576 MP4. 1,814 timestamps reference the same matte. The character is almost stationary in twelve inspected sample frames; all 1,814 frames have not been independently visually checked. This is a single static matte for that particular video, not proof of correct tracking of a moving person. The pack contains no video/audio.
-- `VideoPlaybackBridge.java`: v0.2 bridge extended with exact native `VideoSource$VideoFile.mFilePathName` field resolution (confirmed in supplied DEX), a unique bridge selector and source path. No player controls or player state changes.
-- `VideoDepthRuntime.java`: opt-in background pack I/O and bitmap preparation, exact source SHA-256, native video dimensions and surface-rectangle match, runtime display/lock-screen checks, max one sample in flight, clear video overrides on detach, screen-off, user-present or unavailable sample. Static packs sample about every 250ms; animated packs request another sample 33ms after completion, not a guaranteed 30fps. Actual performance not measured.
-- `apply.py`: guarded patch to exact upstream source. Adds separate `DepthEffects` video entries and connects their alpha bitmap to the existing DST_OUT canvas masking and contour path to native blur. Static entries are not replaced. Preparation occurs off-main; clock draw and native blur invalidation on main. The blur-binding readiness gate is intentionally strict. The native motion/alignment and unlock behavior still require on-device validation.
+An LSPosed extension that places wallpaper subjects in front of the native lock screen clock — including glass clock styles — without replacing Samsung's wallpaper engine.
 
-## Build integration
-With a clean upstream checkout pinned to the exact commit above:
+![Version](https://img.shields.io/badge/version-0.4.1-6750A4?style=flat-square)
+![Android](https://img.shields.io/badge/Android-17-3DDC84?style=flat-square)
+![One UI](https://img.shields.io/badge/One_UI-9-536DFE?style=flat-square)
+![LSPosed](https://img.shields.io/badge/LSPosed-API_102-555555?style=flat-square)
+![Status](https://img.shields.io/badge/status-experimental-E0A040?style=flat-square)
 
+[Download build](https://github.com/Vadinyt/OneUIDepthMask/actions/runs/46499617523) · [Installation](#installation) · [Compatibility](#compatibility) · [Build notes](BUILD.md)
+
+Based on [**BlueOutside / Dressroom Advanced**](https://github.com/BlueOutside/Dressroom-Advanced). Unofficial modification.
+
+</div>
+
+---
+
+## Overview
+
+OneUIDepthMask extends Dressroom Advanced's still-image depth effect to Samsung's native video lock screen wallpapers. It uses Samsung's existing subject detector to generate timestamp-indexed alpha masks locally, then integrates those masks into the native clock and blur rendering paths.
+
+Choose a video through Samsung Gallery, enable video depth in the lock screen editor, and let the module generate the mask. No external wallpaper application or manual mask installation is required for supported automatic workflows.
+
+## Features
+
+| Feature | Description |
+| :--- | :--- |
+| Native video depth | Subject occlusion for Samsung's existing lock screen clock |
+| Glass clock support | Integrates with native blur and clock clipping |
+| Automatic segmentation | Uses Samsung Object Capture in a separate worker process |
+| Temporal masks | Approximately four sampled masks per second, selected by playback position |
+| Automatic crop | Supports the verified centered wallpaper crop geometry |
+| Local caching | Reuses generated masks identified by the installed video's SHA-256 |
+| Editor controls | Enable or disable video depth, retry failed detection, and view generation progress |
+| Offline processing | No cloud inference or external model downloads |
+
+## Compatibility
+
+| Component | Supported target |
+| :--- | :--- |
+| Device | Samsung Galaxy S23+ (SM-S916B) |
+| Android | 17 (API 37) |
+| Interface | One UI 9 |
+| Firmware | S916BXXUAGZIF |
+| Framework | LSPosed / libxposed API 102 |
+| Display | Main display, 1080 × 2340 |
+| Wallpaper | Native Samsung video lock screen wallpaper |
+
+> [!IMPORTANT]
+> This module currently targets the exact device and firmware listed above. Other Galaxy models, firmware versions, display configurations, live wallpapers and gyro wallpapers are not validated or supported by this build.
+
+## Installation
+
+1. Download the ZIP artifact from the [successful v0.4.1 GitHub Actions build](https://github.com/Vadinyt/OneUIDepthMask/actions/runs/46499617523), then extract the APK.
+2. Install `OneUIDepthMask-v0.4.1-auto.apk`.
+3. Enable **OneUIDepthMask (Dressroom Advanced)** in LSPosed with the recommended scopes:
+
+   - System UI
+   - AlwaysOnDisplay
+   - Samsung Wallpaper
+   - Wallpaper and style
+
+4. Reboot the device.
+5. Apply a supported video as the lock screen wallpaper using Samsung Gallery.
+6. In the lock screen clock editor, open **Advanced → Depth** and enable **Clock behind subject (video)**.
+7. Save the changes, lock the device and wake the screen to initiate detection.
+8. Once generation completes, lock and wake the screen again if necessary.
+
+The initial analysis can take time depending on the video. Previously generated masks are reused. The editor displays progress for the **last applied video**, not an uncommitted wallpaper.
+
+> [!CAUTION]
+> OneUIDepthMask retains Dressroom Advanced's application ID. Official Dressroom Advanced and the early v0.3.1 diagnostic build use different signing certificates and cannot be directly updated with this APK. Back up your settings before migrating. Do not run duplicate hooks. Builds from v0.3.2 onward use the project's persistent development signing key, allowing direct updates between compatible builds.
+
+## How it works
+
+```mermaid
+flowchart TD
+    A["Samsung native video wallpaper"] --> B["Playback bridge"]
+    B --> C["Source identity and crop validation"]
+    C --> D{"Matching mask pack?"}
+    D -- Yes --> G["Timestamp-based mask selection"]
+    D -- No --> E["Samsung Object Capture worker"]
+    E --> F["Local SHA-256 keyed mask cache"]
+    F --> G
+    G --> H["Native clock and blur clipping"]
 ```
-python3 /path/to/this/apply.py /path/to/checkout
-python3 /path/to/this/apply.py /path/to/checkout --write
+
+The wallpaper continues playing through Samsung's native engine. The module samples its playback position, validates the source and crop, and applies a corresponding alpha matte to the clock rendering path. Subject inference runs outside SystemUI.
+
+## Project status
+
+Automatic generation and native glass-clock occlusion were demonstrated on the target device in v0.4.0. The v0.4.1 build passes CI checks; its new performance improvements and progress UI still require device testing.
+
+- [x] Native video playback bridge
+- [x] Manual mask support and source validation
+- [x] Automatic Samsung subject segmentation
+- [x] Native clock and glass occlusion
+- [x] Local mask caching and editor controls
+- [x] Progress UI and sampling optimizations implemented in v0.4.1
+- [ ] Animated depth preview before wallpaper application
+- [ ] Higher-frequency, temporally coherent subject tracking
+- [ ] Further glass refraction refinement
+- [ ] Battery, thermal and frame-pacing benchmarks
+- [ ] Wider Galaxy and firmware support
+
+### Current limits
+
+The automatic generator supports unrotated native videos up to 30 seconds and 64 MiB, with supported centered crop geometry and inference dimensions capped at 720 pixels on the longest edge. Generated packs are limited to 48 MiB, and the worker maintains a bounded cache of up to three packs / 96 MiB.
+
+Masks are sampled, not generated for every video frame. Fast subject motion may therefore cause visible alignment errors. AOD video occlusion and animated preview inside the editor are not supported. The effect fails closed when source identity, geometry, or runtime conditions cannot be verified.
+
+## Downloads and development
+
+| Resource | Link |
+| :--- | :--- |
+| Latest verified build | [v0.4.1 — GitHub Actions](https://github.com/Vadinyt/OneUIDepthMask/actions/runs/46499617523) |
+| Build history | [GitHub Actions](https://github.com/Vadinyt/OneUIDepthMask/actions) |
+| Technical documentation | [BUILD.md](BUILD.md) |
+| Upstream source | [Dressroom Advanced — pinned revision](https://github.com/BlueOutside/Dressroom-Advanced/tree/7580179633fb6942f689547d3805fd9241424b08) |
+
+The CI artifact includes the signed APK, SHA-256 checksum, corresponding source and upstream license. GitHub artifacts expire; rebuild through the workflow if the linked artifact is no longer available.
+
+For development, this repository applies guarded patches to the pinned upstream revision rather than maintaining an unrelated Android application. CI verifies the mask pack tooling, timestamp selection, crop geometry and frame policy, compiles the patched Android source, and signs the result using the project's configured signing secret.
+
+For troubleshooting, capture the module logs:
+
+```sh
+su -c 'logcat -d -s OneUIDepthMask:V'
 ```
 
-First command checks patch anchors without writing. Use upstream Gradle/CI build instructions, preserve upstream license and notices, and review the diff. This patch is a replacement for the v0.2 patch; do not stack patches. Upstream code is not redistributed here. No GitHub repository was created or modified.
+Useful markers include `VIDEO_AUTO_GENERATING`, `VIDEO_AUTO_PROGRESS`, `VIDEO_AUTO_READY`, `VIDEO_AUTO_FAILED` and `VIDEO_DEPTH_APPLIED`.
 
-## Opt-in configuration contract (for development only)
-The runtime expects `oneui-depth/config.properties` and `oneui-depth/maskpack.zip` in SystemUI's device-protected files directory. No enabled configuration is supplied. Configuration is read once per SystemUI process. Required properties are `enabled=true`, `crop.left/top/right/bottom` (four integer edges of the source-pixel crop), `surface.left/top/right/bottom` (four edges from the native visible-surface rectangle), `display.width` and `display.height`. Each slash-separated suffix is a distinct property. Crop is mapped to the full display, so any non-full-display surface transform or animation requires additional validation. Geometry must be independently measured and verified; it is not guessed from the wallpaper report. The runtime requires the actual installed video to hash exactly to the supplied source. Samsung transcoding/trimming or a different installed file will disable the effect, even if it looks similar. Resource video sources are intentionally unsupported. Configuration/pack replacement requires SystemUI restart. Do not change filesystem permissions or SELinux policy just to make this work.
+## Credits and license
 
-## Reproducible tests
-```
-javac -d /tmp/oneui-test VideoMaskTimeline.java VideoMaskPack.java tests/TimelineTest.java tests/MaskPackTest.java
-java -cp /tmp/oneui-test dev.denver.dressroomadvanced.TimelineTest
-java -cp /tmp/oneui-test dev.denver.dressroomadvanced.MaskPackTest 9725-maskpack.zip /path/to/original/9725.mp4
-python3 tests/test_pack.py
-```
+- **[BlueOutside / Dressroom Advanced](https://github.com/BlueOutside/Dressroom-Advanced)** — original module, native clock customization and subject detection integration.
+- **[Vadinyt](https://github.com/Vadinyt)** — OneUIDepthMask project direction and device testing; video-depth modifications developed with ChatGPT assistance.
 
-Pure Java tests passed on the actual pack and original video. Python tests passed for a two-mask synthetic fixture, deduplication, source mismatch and opaque-mask rejection. Patch anchors verified against the pinned upstream files via GitHub: all eight single anchors occur once, and exactly three draw lookups match. The full upstream checkout and Android SDK/Gradle are not available in the execution environment, so no complete Android compilation, APK signing, installation, or runtime rendering was performed. No claim is made that the native clock or blur currently displays the result on the phone.
+OneUIDepthMask is an unofficial derivative and is not endorsed by the upstream authors or Samsung.
 
-## Blocking work before enabling on-device
-1. Build the actual upstream plus patch using CI; check libxposed API and Android types. Validate active native VideoEngine (dumpsys alone does not prove which engine executes). Verify `getVisibleRectOfSurface` semantics and actual source crop/mapping, timestamps and installed file identity. Add the Nexus engine adapter if necessary.
-2. Validate actual glass clipping, occlusion ordering, preview vs real rendering, lock/unlock motion and clock invalidation; disable on geometry mismatch. AOD dynamic rendering is deliberately disabled.
-3. For videos with moving subjects, use offline video segmentation/tracking to generate temporally coherent alpha mattes; verify edges frame-by-frame and test real rendering at speed. The current pack generator accepts these masks but does not generate them automatically.
-4. Test CPU/GPU/memory use, frame pacing, thermal and battery behavior. Bound image cache and test HWUI reclamation. Retain the known-good upstream module as rollback.
+Distributed under the [Dressroom Advanced Source-Available License 1.0](LICENSE). Distribution must remain free of charge and include corresponding source under the same terms. This is source-available software, not an unrestricted open-source license.
+
+<div align="center">
+
+**Native wallpaper. Native clock. A new layer of depth.**
+
+</div>
