@@ -12,13 +12,21 @@ An LSPosed extension that places wallpaper subjects in front of the native lock 
 ![LSPosed](https://img.shields.io/badge/LSPosed-API_102-555555?style=flat-square)
 ![Status](https://img.shields.io/badge/status-experimental-E0A040?style=flat-square)
 
-[Download build](https://github.com/Vadinyt/OneUIDepthMask/actions/runs/46499617523) · [Installation](#installation) · [Compatibility](#compatibility) · [Build notes](BUILD.md)
+[**Download APK**](https://github.com/Vadinyt/OneUIDepthMask/releases/download/v0.4.1/OneUIDepthMask-v0.4.1-auto.apk) · [Release notes](https://github.com/Vadinyt/OneUIDepthMask/releases/tag/v0.4.1) · [Installation](#installation) · [Compatibility](#compatibility)
 
 Based on [**BlueOutside / Dressroom Advanced**](https://github.com/BlueOutside/Dressroom-Advanced). Unofficial modification.
 
 </div>
 
 ---
+
+<div align="center">
+
+<img src="docs/depth-illustration.svg" alt="Conceptual illustration of a clock above a wallpaper compared with a subject placed in front of the clock" width="720"/>
+
+<sub>Illustration of the rendering concept, not an actual device screenshot.</sub>
+
+</div>
 
 ## Overview
 
@@ -56,7 +64,7 @@ Choose a video through Samsung Gallery, enable video depth in the lock screen ed
 
 ## Installation
 
-1. Download the ZIP artifact from the [successful v0.4.1 GitHub Actions build](https://github.com/Vadinyt/OneUIDepthMask/actions/runs/46499617523), then extract the APK.
+1. Download [OneUIDepthMask v0.4.1 APK](https://github.com/Vadinyt/OneUIDepthMask/releases/download/v0.4.1/OneUIDepthMask-v0.4.1-auto.apk) from the [release page](https://github.com/Vadinyt/OneUIDepthMask/releases/tag/v0.4.1).
 2. Install `OneUIDepthMask-v0.4.1-auto.apk`.
 3. Enable **OneUIDepthMask (Dressroom Advanced)** in LSPosed with the recommended scopes:
 
@@ -118,12 +126,15 @@ Masks are sampled, not generated for every video frame. Fast subject motion may 
 
 | Resource | Link |
 | :--- | :--- |
-| Latest verified build | [v0.4.1 — GitHub Actions](https://github.com/Vadinyt/OneUIDepthMask/actions/runs/46499617523) |
+| Latest pre-release | [v0.4.1 — APK, checksums and source](https://github.com/Vadinyt/OneUIDepthMask/releases/tag/v0.4.1) |
+| Verified CI build | [GitHub Actions — v0.4.1](https://github.com/Vadinyt/OneUIDepthMask/actions/runs/46499617523) |
+| Changelog | [CHANGELOG.md](CHANGELOG.md) |
+| Contributing | [CONTRIBUTING.md](CONTRIBUTING.md) |
 | Build history | [GitHub Actions](https://github.com/Vadinyt/OneUIDepthMask/actions) |
 | Technical documentation | [BUILD.md](BUILD.md) |
 | Upstream source | [Dressroom Advanced — pinned revision](https://github.com/BlueOutside/Dressroom-Advanced/tree/7580179633fb6942f689547d3805fd9241424b08) |
 
-The CI artifact includes the signed APK, SHA-256 checksum, corresponding source and upstream license. GitHub artifacts expire; rebuild through the workflow if the linked artifact is no longer available.
+The release contains the signed APK, SHA-256 checksums, corresponding source archive and upstream license. Unlike short-lived CI artifacts, release downloads remain available until removed by the maintainer. The v0.4.1 release is an experimental pre-release, not a stable or universal build.
 
 For development, this repository applies guarded patches to the pinned upstream revision rather than maintaining an unrelated Android application. CI verifies the mask pack tooling, timestamp selection, crop geometry and frame policy, compiles the patched Android source, and signs the result using the project's configured signing secret.
 
@@ -134,6 +145,14 @@ su -c 'logcat -d -s OneUIDepthMask:V'
 ```
 
 Useful markers include `VIDEO_AUTO_GENERATING`, `VIDEO_AUTO_PROGRESS`, `VIDEO_AUTO_READY`, `VIDEO_AUTO_FAILED` and `VIDEO_DEPTH_APPLIED`.
+
+## Feedback and support
+
+- [Report a bug](https://github.com/Vadinyt/OneUIDepthMask/issues/new?template=bug_report.yml)
+- [Request a feature](https://github.com/Vadinyt/OneUIDepthMask/issues/new?template=feature_request.yml)
+- [Read the changelog](CHANGELOG.md)
+
+Please include your device model, Android and firmware versions, module version, reproduction steps and relevant redacted logs. Do not post private media, credentials, full device dumps or identifying information.
 
 ## Credits and license
 

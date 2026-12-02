@@ -1,0 +1,64 @@
+name: Publish verified v0.4.1 pre-release
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: release-v0.4.1
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v0.4.1
+      BUILD_RUN: "46499617523"
+      BUILD_SHA: 5c84661d6fbec5fa30437b4a97b1f69ba1869f6b
+      ARTIFACT_ID: "15415284501"
+      ARTIFACT_NAME: OneUIDepthMask-v0.4.1-auto
+      ARTIFACT_DIGEST: sha256:cd2114282d15c3e1fa3a2729ec319682ebcfcfe41a3e175b25aa3a89450663c3
+    steps:
+      - name: Checkout release documentation
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Confirm exact successful build and artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" > run.json
+          jq -e --arg sha "$BUILD_SHA" '.status == "completed" and .conclusion == "success" and .head_sha == $sha' run.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          jq -e --arg name "$ARTIFACT_NAME" --arg digest "$ARTIFACT_DIGEST" --argjson run "$BUILD_RUN" '.name == $name and .digest == $digest and .expired == false and .workflow_run.id == $run' artifact.json
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite."
+            exit 1
+          fi
+      - name: Download original build and verify release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT_NAME" --dir dist
+          cd dist
+          cat <<'HASHES' | sha256sum --check
+          89de940253682299b1156c4488a6699871b20ca5388b8466a454a4b3bc6fff37  OneUIDepthMask-v0.4.1-auto.apk
+          2e2d44eb9913c8548b543fb01e5b2862aefe35fd33b7adec43884aa3400e6ad6  corresponding-source.zip
+          062d6ceb186adc9d63608c0662a62dedfab19ab95c4a53cd609c7787fd857343  UPSTREAM-LICENSE.txt
+          HASHES
+          unzip -tq corresponding-source.zip
+          unzip -tq OneUIDepthMask-v0.4.1-auto.apk
+          mv corresponding-source.zip OneUIDepthMask-v0.4.1-corresponding-source.zip
+          sha256sum OneUIDepthMask-v0.4.1-auto.apk OneUIDepthMask-v0.4.1-corresponding-source.zip UPSTREAM-LICENSE.txt > SHA256SUMS.txt
+      - name: Publish pre-release with verified assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$BUILD_SHA" --prerelease --latest=false \
+            --title "OneUIDepthMask v0.4.1 — Automatic Video Depth" \
+            --notes-file docs/releases/v0.4.1.md \
+            dist/OneUIDepthMask-v0.4.1-auto.apk \
+            dist/OneUIDepthMask-v0.4.1-corresponding-source.zip \
+            dist/SHA256SUMS.txt dist/UPSTREAM-LICENSE.txt
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,assets,url

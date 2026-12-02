@@ -1,0 +1,38 @@
+# Changelog
+
+All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
+
+## [0.4.1] — 2026-11-30
+
+- Decode video samples directly at inference resolution with a full-size fallback.
+- Reuse masks for nearly unchanged frames under conservative time and image-difference limits.
+- Select the nearest timestamped automatic mask to reduce systematic temporal lag.
+- Keep a bounded cache of prepared masks and contours.
+- Show actual processing progress for the last applied video in the Depth editor.
+- Preserve the existing automatic cache and manually calibrated fallback.
+- Fix UTF-8 patch handling on Windows CI runners.
+- Add tests for timestamp grid selection, frame reuse and nearest-sample lookup.
+
+Build 2002. CI passed. On-device performance and the new UI still require verification.
+
+## 0.4.0 — 2026-11-30
+
+- Add automatic local Samsung Object Capture segmentation in a dedicated process.
+- Generate timestamp-indexed mask packs, validate source hashes and cache results.
+- Add a native editor switch for video depth and a retry action.
+- Introduce automatic centered crop validation.
+- Validate automatic generation and glass-clock occlusion on the target Galaxy S23+.
+
+## 0.3.2 — 2026-11-30
+
+- Correct native visibility callbacks, lock-screen lifecycle and display geometry checks.
+- Add source identity and rendering diagnostics.
+- Introduce persistent development signing for compatible upgrades.
+- Validate native clock occlusion with a manually generated mask.
+
+## 0.3.1 — 2026-11-30
+
+- Initial compiled diagnostic probe for the Samsung video engine.
+- Add timestamp-indexed manual mask runtime and guarded upstream patch.
+
+[0.4.1]: https://github.com/Vadinyt/OneUIDepthMask/releases/tag/v0.4.1
