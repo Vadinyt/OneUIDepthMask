@@ -112,6 +112,29 @@ final class VideoPlaybackBridge {
             } catch (Exception | LinkageError error) {
                 Log.i(TAG, "VIDEO_READY_CALLBACK_UNAVAILABLE " + error.getClass().getSimpleName());
             }
+            // Exact Handler and Message signatures verified against the supplied
+            // S916BXXUAGZIF SystemUI classes2.dex. The native handler executes
+            // unchanged, once, after our optional early lifecycle notification.
+            try {
+                Class<?> lifecycle=Class.forName(
+                        "com.android.systemui.keyguard.KeyguardLifecyclesDispatcher$KeyguardLifecycleHandler",
+                        false,loader);
+                Method handle=method(lifecycle,"handleMessage",void.class,android.os.Message.class);
+                handles.add(module.hook(handle).setId("oneui-depth.keyguard.lifecycle")
+                        .intercept(chain->{
+                            try{
+                                android.os.Message msg=(android.os.Message)chain.getArg(0);
+                                if(msg!=null&&VideoWakePolicy.lifecycleKind(msg.what)!=0)
+                                    VideoDepthRuntime.nativeLifecycle(msg.what);
+                            }catch(RuntimeException|LinkageError failure){
+                                Log.w(TAG,"VIDEO_TRANSITION_CALLBACK_ERROR",failure);
+                            }
+                            return chain.proceed();
+                        }));
+                Log.i(TAG,"VIDEO_TRANSITION_HOOK_BOUND");
+            }catch(Exception|LinkageError unavailable){
+                Log.i(TAG,"VIDEO_TRANSITION_HOOK_UNAVAILABLE "+unavailable.getClass().getSimpleName());
+            }
             INSTALLED.put(loader, bridge);
             Log.i(TAG, "VIDEO_BRIDGE_BOUND");
         } catch (Exception | LinkageError error) {

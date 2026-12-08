@@ -2,6 +2,16 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
+## 0.4.9 — development build
+
+- Observe verified native Samsung KeyguardLifecycleHandler messages before handling.
+- Begin the existing bounded exit hold at the native sleep start, before visibility teardown.
+- Prevent new video sampling during native sleep and clear at native sleep completion or display-off.
+- Preserve the already valid warm startup matte across transient incoming visibility loss.
+- Add native lifecycle and hold-skip diagnostics. Keep the existing Fast Path.
+
+Build 2010. Firmware-specific passive hook; runtime validation required.
+
 ## 0.4.8 — development build
 
 - Reuse upstream native clock geometry observation for dynamic video matte alignment.

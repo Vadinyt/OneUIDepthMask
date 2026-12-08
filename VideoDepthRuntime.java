@@ -38,6 +38,41 @@ final class VideoDepthRuntime {
     // Keep only an already submitted matte during an outgoing visibility
     // transition. No position extrapolation or decoder work while asleep.
     private static long exitUntil;
+    // Explicit, early native sleep phase. Never treat a completed sleep as
+    // an interactive lockscreen simply because PowerManager lags a callback.
+    private static boolean nativeSleeping;
+    private static boolean exitAttempted;
+    static void nativeLifecycle(int what){
+        if(Looper.myLooper()!=Looper.getMainLooper()){
+            MAIN.post(()->nativeLifecycle(what));return;
+        }
+        if(!enabled)return;
+        int kind=VideoWakePolicy.lifecycleKind(what);
+        if(kind==0)return;
+        Log.i(TAG,"VIDEO_TRANSITION_NATIVE what="+what+" kind="+kind);
+        if(kind==1){ // started going to sleep / screen turning off
+            if(!nativeSleeping){
+                nativeSleeping=true;exitAttempted=false;
+                stopForSleep();
+                armWarm();
+            }
+        }else if(kind==2){ // screen turned off
+            nativeSleeping=true;
+            stop(); // explicit screen-off terminates all rendering, including a hold
+        }else if(kind==3){ // started waking / screen turning on
+            if(nativeSleeping){
+                nativeSleeping=false;exitAttempted=false;
+                cancelExit();
+                // Only clear if this is still the outgoing entry. If the
+                // broadcast raced ahead and attached a valid warm matte, retain it.
+                if(!confirmedFresh()&&!warmValid()&&!startupValid())clear();
+            }
+            if(lockInteractive())screenOn();
+        }else if(kind==4){ // finished going to sleep
+            nativeSleeping=true;
+            stop();
+        }
+    }
     private static final Runnable EXIT_EXPIRE=()->{
         if(exitUntil!=0&&SystemClock.elapsedRealtime()>=exitUntil){
             exitUntil=0;
@@ -78,11 +113,21 @@ final class VideoDepthRuntime {
     private static boolean beginExit(){
         if(exitValid())return true; // never extend a hold on repeated callbacks
         cancelExit();
-        if(!(confirmedFresh()||warmValid()||startupValid())||!keyguardLocked()||!mainDisplayOn())return false;
+        if(nativeSleeping&&exitAttempted)return false;
+        if(nativeSleeping)exitAttempted=true;
+        boolean fresh=confirmedFresh()||warmValid()||startupValid();
+        boolean locked=keyguardLocked(),on=mainDisplayOn();
+        if(!fresh||!locked||!on){
+            if(nativeSleeping)Log.i(TAG,"VIDEO_TRANSITION_HOLD_SKIP fresh="+fresh+" locked="+locked+" displayOn="+on);
+            return false;
+        }
         if(warmFromPermit&&(warmGuard==null||warmGuard.invalid.get()))return false;
         boolean present=false;
         for(View v:CLOCKS)if(displayEligible(v)&&DepthEffects.hasVideo(v)){present=true;break;}
-        if(!present)return false;
+        if(!present){
+            if(nativeSleeping)Log.i(TAG,"VIDEO_TRANSITION_HOLD_SKIP noSubmittedClock");
+            return false;
+        }
         exitUntil=SystemClock.elapsedRealtime()+VideoWakePolicy.EXIT_HOLD_MS;
         MAIN.postDelayed(EXIT_EXPIRE,VideoWakePolicy.EXIT_HOLD_MS+1);
         Log.i(TAG,"VIDEO_TRANSITION_HOLD_BEGIN");
@@ -323,6 +368,10 @@ final class VideoDepthRuntime {
     // Called on the main looper from the actual Samsung video visibility hook.
     static void nativeVisibilityChanged(boolean visible) {
         if (!enabled) return;
+        if(nativeSleeping){
+            if(!visible)stopForSleep();
+            return;
+        }
         if (visible) {
             if (lockInteractive()) beginWake();
             poke(0);
@@ -355,6 +404,9 @@ final class VideoDepthRuntime {
         }
     }
     private static void screenOn() {
+        // The broadcast is a fallback when a native lifecycle callback is
+        // missing. It must not be gated by the prior sleep phase.
+        nativeSleeping=false;exitAttempted=false;
         // Resume from the existing warm cache, not the outgoing frame.
         if(exitUntil!=0){cancelExit();if(!applied&&!warmValid()&&!startupValid())clear();}
         beginWake();
@@ -362,7 +414,7 @@ final class VideoDepthRuntime {
         tryWarm();poke(0);
     }
     private static void poke(long delay) {
-        if (!enabled) return;
+        if (!enabled || nativeSleeping) return;
         if(lockInteractive()){beginWake();tryWarm();}
         retryUntil = SystemClock.elapsedRealtime() + 10_000;
         schedule(delay);
@@ -371,7 +423,7 @@ final class VideoDepthRuntime {
         return VideoWakePolicy.retry(SystemClock.elapsedRealtime(),wakeAt,steady);
     }
     private static boolean lockInteractive() {
-        if (!enabled || context == null) return false;
+        if (!enabled || context == null || nativeSleeping) return false;
         try {
             PowerManager pm = context.getSystemService(PowerManager.class);
             KeyguardManager km = context.getSystemService(KeyguardManager.class);
@@ -460,8 +512,14 @@ final class VideoDepthRuntime {
                                 generation++;forgetWarm();discardStartup();clear();prewarmAttempted=false;poke(0);
                             }else if(Intent.ACTION_SCREEN_ON.equals(action)) screenOn();
                             else {
-                                if(Intent.ACTION_SCREEN_OFF.equals(action)){stopForSleep();armWarm();}
-                                else stop(); // explicit user-present is a hard clear
+                                if(Intent.ACTION_SCREEN_OFF.equals(action)){
+                                    // Broadcast fallback, but do not reopen an already
+                                    // completed native sleep transition.
+                                    stopForSleep();armWarm();
+                                }else {
+                                    nativeSleeping=false;exitAttempted=false;
+                                    stop(); // explicit user-present is a hard clear
+                                }
                             }
                         }
                     },filter,Context.RECEIVER_NOT_EXPORTED);
@@ -535,7 +593,7 @@ final class VideoDepthRuntime {
         return "VIDEO_CLOCK_PROVIDER_UNSUPPORTED";
     }
     private static void schedule(long ms) {
-        if(!enabled || inFlight) return;
+        if(!enabled || inFlight || nativeSleeping) return;
         long due=SystemClock.uptimeMillis()+Math.max(0,ms);
         // A later layout/visibility event must not postpone an already scheduled sample.
         if(due>=scheduledAt)return;
@@ -577,6 +635,15 @@ final class VideoDepthRuntime {
         for(View v:new ArrayList<>(CLOCKS)) DepthEffects.clearVideo(v);
     }
     private static void suspendNative() {
+        // A brief native hide/show during the incoming animation is not
+        // evidence of another source. Keep the existing bounded startup
+        // matte, but reject all old in-flight samples and recheck geometry.
+        if(warmValid()&&!nativeReported&&!wakeReported&&lockInteractive()){
+            generation++;readyPulse=false;prewarmAttempted=false;discardStartup();
+            MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;
+            Log.i(TAG,"VIDEO_TRANSITION_WAKE_RETAIN");
+            retryIfWaiting();return;
+        }
         boolean hold=beginExit();
         generation++;readyPulse=false;prewarmAttempted=false;discardStartup();dropWarm();warmAttempted=false;
         MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;
@@ -609,7 +676,9 @@ final class VideoDepthRuntime {
             if(SystemClock.elapsedRealtime()>=retryUntil)return;
         }
         VideoPlaybackBridge bridge=VideoPlaybackBridge.activeBridge();
-        if(bridge==null) {status("VIDEO_WAIT_BRIDGE"); discardStartup();clear(); schedule(retryDelay(500)); return;}
+        if(bridge==null) {status("VIDEO_WAIT_BRIDGE"); discardStartup();
+            if(!warmValid()&&!confirmedFresh())clearUnlessExit();
+            schedule(retryDelay(500));return;}
         inFlight=true; long token=generation;
         bridge.request(MAIN, sample -> {
             if(token!=generation || !lockInteractive()) {done(token,null,250); return;}

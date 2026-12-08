@@ -5,6 +5,17 @@ final class VideoWakePolicy {
     private static final long FAST_RETRY_MS=32;
     static final long STARTUP_SAMPLE_MS=500;
     static final long EXIT_HOLD_MS=350;
+    // Mapping from KeyguardLifecycleHandler.getTraceName(Message), exact
+    // S916BXXUAGZIF classes2.dex packed-switch 0..7.
+    static int lifecycleKind(int what){
+        return switch(what){
+            case 2,6 -> 1; // SCREEN_TURNING_OFF / STARTED_GOING_TO_SLEEP
+            case 3 -> 2; // SCREEN_TURNED_OFF
+            case 0,4 -> 3; // SCREEN_TURNING_ON / STARTED_WAKING_UP
+            case 7 -> 4; // FINISHED_GOING_TO_SLEEP
+            default -> 0;
+        };
+    }
     static boolean exitValid(long until,long now){
         return until>0&&now<until&&until-now<=EXIT_HOLD_MS;
     }
