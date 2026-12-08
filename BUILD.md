@@ -1,4 +1,4 @@
-# OneUIDepthMask v0.4.3 — early mask preparation
+# OneUIDepthMask v0.4.4 — native readiness callback
 
 Unofficial modification of BlueOutside / Dressroom Advanced: https://github.com/BlueOutside/Dressroom-Advanced/tree/7580179633fb6942f689547d3805fd9241424b08 . Retains the upstream source-available license and attribution. Do not sell or paywall this derivative.
 
@@ -15,3 +15,7 @@ Version code 2003. Immediate wake scheduling, earliest-deadline coalescing, a bo
 ## v0.4.3
 
 Version code 2004. The v0.4.2 device logs showed 1575/534/708 ms to mask submission, with a cold cache hit at +961 ms and native samples unavailable earlier in all three wakes. v0.4.3 opens the local ZIP index at runtime initialization and permits one metadata-only prewarm per wake/source before the player reports a valid position. Only a SHA-256 and geometry-verified existing cache may be prepared this way; no detection is submitted by prewarm and no mask is rendered at an invented position. Completed native sample timeouts are cancelled. VIDEO_WAKE_NATIVE_READY, VIDEO_WAKE_PREWARM and VIDEO_WAKE_MASK_PREPARED separate player readiness and worker latency from mask submission. These are diagnostic timestamps, not display presentation measurements. Native Samsung readiness remains a hard gate, so no first-frame or sub-100 ms guarantee. Device verification required; public release remains unchanged.
+
+## v0.4.4
+
+Version code 2005. Adds an optional passive hook on the exact native PlayerSession.onSurfaceAndPlayerReady(android.view.Surface) signature verified in the supplied firmware DEX. Signals are accepted only from the active session of the unique visible lock wallpaper engine on its worker. Readiness pulses expedite normal validated sampling; the existing polling path remains a fallback. Duplicate/home-engine visibility events no longer reset lock-screen timing. Transient native invisibility still clears the effect and invalidates outstanding work, but preserves wake timing while the device is interactive and locked. Stale prepared samples trigger a new position request without rendering outdated data. Diagnostics distinguish the readiness event, first successful position sample and stale samples. The native player is unchanged. No speculative first-frame mask, no AOD occlusion, no guaranteed instant render. On-device verification remains required. Public release unchanged.

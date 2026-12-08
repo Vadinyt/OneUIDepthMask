@@ -8,6 +8,9 @@ final class VideoWakePolicy {
             return Math.min(steady,FAST_RETRY_MS);
         return steady;
     }
+    static long afterReadyPulse(long delay,boolean pulse,boolean applied) {
+        return pulse&&!applied?0:delay;
+    }
     static boolean fresh(long sampledAt,long now,boolean isStatic) {
         return sampledAt>0&&now>=sampledAt&&now-sampledAt<=(isStatic?500:250);
     }

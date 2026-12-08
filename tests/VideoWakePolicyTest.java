@@ -8,6 +8,9 @@ public final class VideoWakePolicyTest {
         yes(VideoWakePolicy.retry(2500,0,500)==500);
         yes(VideoWakePolicy.retry(999,1000,250)==250);
         yes(VideoWakePolicy.retry(1000,1000,16)==16);
+        yes(VideoWakePolicy.afterReadyPulse(500,true,false)==0);
+        yes(VideoWakePolicy.afterReadyPulse(80,true,true)==80);
+        yes(VideoWakePolicy.afterReadyPulse(32,false,false)==32);
         yes(VideoWakePolicy.fresh(1000,1250,false));
         yes(!VideoWakePolicy.fresh(1000,1251,false));
         yes(VideoWakePolicy.fresh(1000,1500,true));

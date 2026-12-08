@@ -77,23 +77,23 @@ jobs:
           Write-Host "::add-mask::$env:ONEUIDEPTH_KEY_PASSWORD"
           [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($signing.keystore))
           try {
-            & $signer sign --ks $key --ks-type PKCS12 --ks-key-alias oneuidepth --ks-pass env:ONEUIDEPTH_KEY_PASSWORD --key-pass env:ONEUIDEPTH_KEY_PASSWORD --out output/OneUIDepthMask-v0.4.3-auto.apk $apk.FullName
+            & $signer sign --ks $key --ks-type PKCS12 --ks-key-alias oneuidepth --ks-pass env:ONEUIDEPTH_KEY_PASSWORD --key-pass env:ONEUIDEPTH_KEY_PASSWORD --out output/OneUIDepthMask-v0.4.4-auto.apk $apk.FullName
             if ($LASTEXITCODE -ne 0) { throw 'Signing failed' }
           } finally {
             Remove-Item $key -Force
             Remove-Item Env:ONEUIDEPTH_KEY_PASSWORD
             Remove-Item Env:ONEUIDEPTH_SIGNING
           }
-          & $signer verify --verbose --print-certs output/OneUIDepthMask-v0.4.3-auto.apk
+          & $signer verify --verbose --print-certs output/OneUIDepthMask-v0.4.4-auto.apk
           if ($LASTEXITCODE -ne 0) { throw 'APK verification failed' }
-          Get-FileHash output/OneUIDepthMask-v0.4.3-auto.apk -Algorithm SHA256 | Format-List | Out-File output/SHA256.txt
+          Get-FileHash output/OneUIDepthMask-v0.4.4-auto.apk -Algorithm SHA256 | Format-List | Out-File output/SHA256.txt
           Copy-Item upstream/LICENSE output/UPSTREAM-LICENSE.txt
           Copy-Item BUILD.md output/BUILD.md
           Compress-Archive -Path upstream/app,upstream/scripts,upstream/build.gradle.kts,upstream/settings.gradle.kts,upstream/build-local.ps1,upstream/LICENSE -DestinationPath output/corresponding-source.zip
       - name: Upload diagnostic APK and corresponding source
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: OneUIDepthMask-v0.4.3-auto
+          name: OneUIDepthMask-v0.4.4-auto
           path: output/
           if-no-files-found: error
           retention-days: 7

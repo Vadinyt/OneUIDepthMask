@@ -2,6 +2,16 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
+## 0.4.4 — development build
+
+- Observe Samsung's native surface/player readiness callback and expedite normal validated sampling.
+- Ignore irrelevant and duplicate wallpaper-engine visibility events.
+- Preserve physical wake timing across transient native visibility changes.
+- Immediately resample stale prepared frames and add native-event/staleness diagnostics.
+- Retain the existing polling fallback, signature and mask cache.
+
+Build 2005. Device validation required.
+
 ## 0.4.3 — development build
 
 - Prime the local mask archive index before the first native playback sample.

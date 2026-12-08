@@ -84,8 +84,8 @@ final class VideoPlaybackBridge {
                         Object result = chain.proceed();
                         try {
                             boolean shown = (boolean) chain.getArg(0);
-                            bridge.observe(chain.getThisObject(), shown);
-                            bridge.probeVisibilityChanged();
+                            if (bridge.observe(chain.getThisObject(), shown))
+                                bridge.probeVisibilityChanged();
                         }
                         catch (Exception | LinkageError ignored) { }
                         return result;
@@ -93,8 +93,25 @@ final class VideoPlaybackBridge {
             handles.add(module.hook(method(e, "onDestroy", void.class))
                     .setId("oneui-depth.video.destroy").intercept(chain -> {
                         try { return chain.proceed(); }
-                        finally { bridge.remove(chain.getThisObject()); bridge.probeVisibilityChanged(); }
+                        finally { if (bridge.remove(chain.getThisObject())) bridge.probeVisibilityChanged(); }
                     }));
+            // Optional low-latency signal. This exact signature exists in the
+            // supplied S916BXXUAGZIF SystemUI classes4.dex. Keep polling if the
+            // hook cannot be installed; it must never disable the base bridge.
+            try {
+                Class<?> playerSession = Class.forName(SESSION, false, loader);
+                handles.add(module.hook(method(playerSession, "onSurfaceAndPlayerReady",
+                                void.class, android.view.Surface.class))
+                        .setId("oneui-depth.video.player-ready").intercept(chain -> {
+                            Object result = chain.proceed();
+                            try { bridge.signalReady(chain.getThisObject()); }
+                            catch (Exception | LinkageError ignored) {}
+                            return result;
+                        }));
+                Log.i(TAG, "VIDEO_READY_CALLBACK_BOUND");
+            } catch (Exception | LinkageError error) {
+                Log.i(TAG, "VIDEO_READY_CALLBACK_UNAVAILABLE " + error.getClass().getSimpleName());
+            }
             INSTALLED.put(loader, bridge);
             Log.i(TAG, "VIDEO_BRIDGE_BOUND");
         } catch (Exception | LinkageError error) {
@@ -102,13 +119,39 @@ final class VideoPlaybackBridge {
             Log.w(TAG, "VIDEO_BRIDGE_UNAVAILABLE", error);
         }
     }
-    private synchronized void observe(Object engine, boolean shown) throws Exception {
+    private synchronized boolean observe(Object engine, boolean shown) throws Exception {
         Object src = source.get(engine);
-        // 6 is the observed main-display lock wallpaper flag on this firmware.
-        if (shown && src != null && which.getInt(src) == 6) visible.put(engine, true);
-        else visible.remove(engine);
+        // Ignore home/other-display engines, and duplicate visibility events.
+        // Removal still matters if a previously tracked engine changed its source.
+        if (shown && src != null && which.getInt(src) == 6)
+            return visible.put(engine, true) == null;
+        return visible.remove(engine) != null;
     }
-    private synchronized void remove(Object engine) { visible.remove(engine); }
+    private synchronized boolean remove(Object engine) { return visible.remove(engine) != null; }
+    private void signalReady(Object reportedSession) throws Exception {
+        Object engine=uniqueVisible();
+        if(engine==null || reportedSession==null)return;
+        Handler worker=(Handler)handler.get(engine);
+        if(worker==null)return;
+        WeakReference<Object> engineRef=new WeakReference<>(engine);
+        WeakReference<Object> sessionRef=new WeakReference<>(reportedSession);
+        Runnable check=()->{
+            try {
+                Object current=engineRef.get(), reported=sessionRef.get();
+                if(current==null||reported==null||current!=uniqueVisible())return;
+                Object c=controller.get(current);
+                if(c==null||session.get(c)!=reported)return;
+                Object src=source.get(current);
+                if(src==null||which.getInt(src)!=6)return;
+                // This notification only expedites a normal sample; never
+                // assume a position or modify the native playback state.
+                if((boolean)ready.invoke(reported)&&!(boolean)released.invoke(reported))
+                    PROBE_MAIN.post(VideoDepthRuntime::nativePlayerReady);
+            } catch(Exception|LinkageError ignored){}
+        };
+        if(Looper.myLooper()==worker.getLooper())check.run();
+        else worker.post(check);
+    }
     private synchronized Object uniqueVisible() {
         return visible.size() == 1 ? visible.keySet().iterator().next() : null;
     }

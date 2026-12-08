@@ -27,7 +27,7 @@ final class VideoDepthRuntime {
     private static long generation;
     private static long confirmedAt, retryUntil, wakeAt, wakeProbeUntil;
     private static long scheduledAt=Long.MAX_VALUE;
-    private static boolean wakeReported,nativeReported,prewarmAttempted,prepareReported;
+    private static boolean wakeReported,nativeReported,prewarmAttempted,prepareReported,readyPulse,readyEventReported,staleReported;
     private static long nextHashAttempt;
     private static String lastStatus = "", lastWorkerStatus = "";
     private static boolean applied;
@@ -82,12 +82,30 @@ final class VideoDepthRuntime {
         if (visible) {
             if (lockInteractive()) beginWake();
             poke(0);
-        } else stop();
+        } else {
+            // Invalidate immediately on loss of the visible native engine,
+            // but do not reset a physical wake's timer on transient hide/show.
+            if(lockInteractive()) suspendNative();
+            else stop();
+        }
+    }
+    static void nativePlayerReady() {
+        if(!enabled || !lockInteractive() || applied)return;
+        beginWake();
+        if(!readyEventReported) {
+            readyEventReported=true;
+            Log.i(TAG,"VIDEO_WAKE_NATIVE_EVENT elapsedMs="+(SystemClock.elapsedRealtime()-wakeAt));
+        }
+        // Never start concurrent native/IO requests. If one is already in
+        // flight, consume this pulse when it completes.
+        if(inFlight){readyPulse=true;return;}
+        poke(0);
     }
     private static void beginWake() {
         long now=SystemClock.elapsedRealtime();
         if(wakeAt==0){
-            wakeAt=now;wakeReported=nativeReported=prewarmAttempted=prepareReported=false;
+            wakeAt=now;
+            wakeReported=nativeReported=prewarmAttempted=prepareReported=readyEventReported=staleReported=readyPulse=false;
             Log.i(TAG,"VIDEO_WAKE_BEGIN");
         }
     }
@@ -227,8 +245,16 @@ final class VideoDepthRuntime {
         MAIN.removeCallbacks(TICK);scheduledAt=due;MAIN.postAtTime(TICK,due);
     }
     private static void clear() { confirmedAt=0; applied=false; for(View v:new ArrayList<>(CLOCKS)) DepthEffects.clearVideo(v); }
+    private static void suspendNative() {
+        generation++;readyPulse=false;prewarmAttempted=false;
+        MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;clear();
+        // Keep the existing retry deadline and wake timestamp. Visibility
+        // notifications or the bounded fallback can resume sampling.
+        retryIfWaiting();
+    }
     private static void stop() {
-        generation++; retryUntil=0;wakeAt=0;wakeProbeUntil=0;wakeReported=false;
+        generation++; retryUntil=0;wakeAt=0;wakeProbeUntil=0;
+        wakeReported=nativeReported=prewarmAttempted=prepareReported=readyEventReported=staleReported=readyPulse=false;
         MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;clear();
     }
     private static void tick() {
@@ -283,16 +309,31 @@ final class VideoDepthRuntime {
                     }
                     // A slow cache load must not display an outdated temporal mask.
                     boolean fresh=VideoWakePolicy.fresh(sample.sampledAtMs(),SystemClock.elapsedRealtime(),staticPack);
-                    done(token,fresh?frame:null,frame==null||!fresh
-                            ?retryDelay(autoPackLoaded?100:500):(staticPack?250:80));
+                    if(token==generation&&!fresh&&!staleReported&&wakeAt>0) {
+                        staleReported=true;
+                        Log.i(TAG,"VIDEO_WAKE_STALE_SAMPLE ageMs="+(SystemClock.elapsedRealtime()-sample.sampledAtMs())
+                                +" workerMs="+workerMs);
+                    }
+                    // When a preparation finished but its sample aged out,
+                    // request a fresh position immediately. The prepared cache
+                    // remains valid, but the old position must not be drawn.
+                    long delay=frame==null ? retryDelay(autoPackLoaded?100:500)
+                            : !fresh ? 0 : (staticPack?250:80);
+                    done(token,fresh?frame:null,delay);
                 });
             });
         });
     }
     private static void done(long token,DepthEffects.PreparedVideo frame,long delay) {
         inFlight=false;
+        boolean pulse=readyPulse;readyPulse=false;
         if(token!=generation) {clear(); if(lockInteractive())schedule(0);else retryIfWaiting(); return;}
-        if(!anyEligible()) {clear(); retryIfWaiting(); return;}
+        if(!anyEligible()) {
+            clear();
+            if(pulse&&lockInteractive()&&SystemClock.elapsedRealtime()<retryUntil)schedule(0);
+            else retryIfWaiting();
+            return;
+        }
         if(frame==null) clear();
         else {
             confirmedAt=SystemClock.elapsedRealtime();
@@ -311,7 +352,7 @@ final class VideoDepthRuntime {
                 clear();
             }
         }
-        schedule(delay);
+        schedule(VideoWakePolicy.afterReadyPulse(delay,pulse,applied));
     }
     private static DepthEffects.PreparedVideo select(VideoPlaybackBridge.Sample sample) throws Exception {
         autoPackLoaded=false;
