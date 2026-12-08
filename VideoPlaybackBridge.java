@@ -185,7 +185,7 @@ final class VideoPlaybackBridge {
                             if(s!=null && (boolean)ready.invoke(s) && !(boolean)released.invoke(s))
                                 ms=(int)position.invoke(s);
                             if(src==source.get(current) && current==uniqueVisible()
-                                    && (c==null||s==session.get(c)))
+                                    && c==controller.get(current) && (c==null||s==session.get(c)))
                                 sample=new Sample(ms,dimensions.x,dimensions.y,new Rect(rect),path,SystemClock.elapsedRealtime());
                         }
                     }

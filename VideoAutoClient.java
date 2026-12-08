@@ -80,8 +80,7 @@ final class VideoAutoClient {
         if(mode(c)!=1)return;
         Rect mapped=ensureLocal(c,sample,dw,dh);
         if(mapped!=null&&pack!=null&&sha.equals(packSha)){
-            prepare(pack.firstMask(),mapped);
-            log("VIDEO_AUTO_FIRST_MASK_PREPARED");
+            if(prepare(pack.firstMask(),mapped)!=null)log("VIDEO_AUTO_FIRST_MASK_PREPARED");
         }
     }
     DepthEffects.PreparedVideo select(Context c,VideoPlaybackBridge.Sample sample,int dw,int dh)throws Exception {
@@ -96,7 +95,7 @@ final class VideoAutoClient {
             if(reply==null){log("VIDEO_AUTO_NO_RESPONSE");return null;}
             String result=reply.getString("status","");
             if("missing".equals(result)){
-                try(ParcelFileDescriptor fd=ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY)){
+                try(ParcelFileDescriptor fd=ParcelFileDescriptor.open(new File(sample.sourcePath()),ParcelFileDescriptor.MODE_READ_ONLY)){
                     args.putParcelable("media",fd);
                     reply=c.getContentResolver().call(VideoDepthBroker.URI,"submit",sha,args);
                     result=reply==null?"no_response":reply.getString("status","");
