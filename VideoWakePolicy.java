@@ -4,6 +4,10 @@ final class VideoWakePolicy {
     static final long WAKE_PROBE_MS=1500;
     private static final long FAST_RETRY_MS=32;
     static final long STARTUP_SAMPLE_MS=500;
+    static final long EXIT_HOLD_MS=350;
+    static boolean exitValid(long until,long now){
+        return until>0&&now<until&&until-now<=EXIT_HOLD_MS;
+    }
     static final int STARTUP_MAX_POSITION_MS=500;
     // A permit is only a provisional fast path; every wake still revalidates.
     static final long PERMIT_MAX_MS=30L*60*1000;

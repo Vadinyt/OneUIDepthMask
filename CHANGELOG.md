@@ -2,6 +2,16 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
+## 0.4.8 — development build
+
+- Reuse upstream native clock geometry observation for dynamic video matte alignment.
+- Hold an already submitted matte for at most 350 ms during outgoing visibility transitions, only on the interactive display surface while keyguard is locked.
+- Clear at DOZE/OFF, unlock, source changes or expiration.
+- Retain fresh confirmed masks through transient sample failures and avoid clearing new-generation frames from stale callbacks.
+- Preserve the v0.4.7 warm wake path.
+
+Build 2009. Experimental transition heuristic; device validation required.
+
 ## 0.4.7 — development build
 
 - Arm the verified warm snapshot before wake and refresh on screen-off.

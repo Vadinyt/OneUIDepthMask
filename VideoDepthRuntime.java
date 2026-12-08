@@ -35,6 +35,62 @@ final class VideoDepthRuntime {
     private static long nextHashAttempt;
     private static String lastStatus = "", lastWorkerStatus = "";
     private static boolean applied;
+    // Keep only an already submitted matte during an outgoing visibility
+    // transition. No position extrapolation or decoder work while asleep.
+    private static long exitUntil;
+    private static final Runnable EXIT_EXPIRE=()->{
+        if(exitUntil!=0&&SystemClock.elapsedRealtime()>=exitUntil){
+            exitUntil=0;
+            if(!applied&&!warmValid()&&!startupValid())clear();
+            Log.i(TAG,"VIDEO_TRANSITION_HOLD_END");
+        }
+    };
+    private static final Runnable FRAME_EXPIRE=()->{
+        if(applied&&!confirmedFresh()){
+            confirmedAt=0;applied=false;
+            if(!exitValid()&&!warmValid()&&!startupValid())clear();
+        }
+    };
+    private static boolean confirmedFresh(){
+        long now=SystemClock.elapsedRealtime();
+        return confirmedAt>0&&now>=confirmedAt&&now-confirmedAt<=(staticPack?650:250);
+    }
+    private static boolean keyguardLocked(){
+        if(context==null)return false;
+        try{
+            KeyguardManager km=context.getSystemService(KeyguardManager.class);
+            return km!=null&&km.isKeyguardLocked();
+        }catch(RuntimeException error){return false;}
+    }
+    private static boolean mainDisplayOn(){
+        try{
+            android.hardware.display.DisplayManager dm=context.getSystemService(android.hardware.display.DisplayManager.class);
+            Display d=dm==null?null:dm.getDisplay(Display.DEFAULT_DISPLAY);
+            return d!=null&&d.getState()==Display.STATE_ON;
+        }catch(RuntimeException error){return false;}
+    }
+    private static boolean exitValid(){
+        return VideoWakePolicy.exitValid(exitUntil,SystemClock.elapsedRealtime())&&keyguardLocked()&&mainDisplayOn();
+    }
+    private static void cancelExit(){
+        exitUntil=0;MAIN.removeCallbacks(EXIT_EXPIRE);
+    }
+    private static boolean beginExit(){
+        if(exitValid())return true; // never extend a hold on repeated callbacks
+        cancelExit();
+        if(!(confirmedFresh()||warmValid()||startupValid())||!keyguardLocked()||!mainDisplayOn())return false;
+        if(warmFromPermit&&(warmGuard==null||warmGuard.invalid.get()))return false;
+        boolean present=false;
+        for(View v:CLOCKS)if(displayEligible(v)&&DepthEffects.hasVideo(v)){present=true;break;}
+        if(!present)return false;
+        exitUntil=SystemClock.elapsedRealtime()+VideoWakePolicy.EXIT_HOLD_MS;
+        MAIN.postDelayed(EXIT_EXPIRE,VideoWakePolicy.EXIT_HOLD_MS+1);
+        Log.i(TAG,"VIDEO_TRANSITION_HOLD_BEGIN");
+        return true;
+    }
+    private static void clearUnlessExit(){
+        if(!exitValid())clear();
+    }
     private static String lastSamplePath;
     private static Rect lastSampleSurface;
     private static int lastSampleWidth,lastSampleHeight;
@@ -118,7 +174,7 @@ final class VideoDepthRuntime {
     }
     private static final Runnable WARM_EXPIRE=()->{
         if(warmApplied&&SystemClock.elapsedRealtime()>=warmExpiry){
-            warmApplied=false;if(!applied)clear();
+            warmApplied=false;if(!applied)clearUnlessExit();
         }
     };
     private static int lockWallpaperId(){
@@ -218,7 +274,7 @@ final class VideoDepthRuntime {
         });
     }
     private static final Runnable STARTUP_EXPIRE=()->{
-        if(startupFrame!=null&&!startupValid()){discardStartup();if(!applied)clear();}
+        if(startupFrame!=null&&!startupValid()){discardStartup();if(!applied)clearUnlessExit();}
     };
     // Worker-owned after initial load. Configuration is immutable until SystemUI restart.
     private static Config config;
@@ -274,7 +330,7 @@ final class VideoDepthRuntime {
             // Invalidate immediately on loss of the visible native engine,
             // but do not reset a physical wake's timer on transient hide/show.
             if(lockInteractive()) suspendNative();
-            else stop();
+            else stopForSleep();
         }
     }
     static void nativePlayerReady() {
@@ -299,6 +355,8 @@ final class VideoDepthRuntime {
         }
     }
     private static void screenOn() {
+        // Resume from the existing warm cache, not the outgoing frame.
+        if(exitUntil!=0){cancelExit();if(!applied&&!warmValid()&&!startupValid())clear();}
         beginWake();
         wakeProbeUntil=SystemClock.elapsedRealtime()+VideoWakePolicy.WAKE_PROBE_MS;
         tryWarm();poke(0);
@@ -362,7 +420,7 @@ final class VideoDepthRuntime {
             Log.i(TAG, "VIDEO_CLOCK_WATCH " + v.getClass().getSimpleName());
             v.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
                 @Override public void onViewAttachedToWindow(View view) { poke(0); }
-                @Override public void onViewDetachedFromWindow(View view) { DepthEffects.clearVideo(view); if(!anyEligible()) { clear(); retryIfWaiting(); } }
+                @Override public void onViewDetachedFromWindow(View view) { DepthEffects.clearVideo(view); if(!anyEligible()) { clearUnlessExit(); retryIfWaiting(); } }
             });
         }
         if (!initialized && !loading) initialize(v.getContext());
@@ -402,12 +460,25 @@ final class VideoDepthRuntime {
                                 generation++;forgetWarm();discardStartup();clear();prewarmAttempted=false;poke(0);
                             }else if(Intent.ACTION_SCREEN_ON.equals(action)) screenOn();
                             else {
-                                stop();
-                                if(Intent.ACTION_SCREEN_OFF.equals(action))armWarm();
+                                if(Intent.ACTION_SCREEN_OFF.equals(action)){stopForSleep();armWarm();}
+                                else stop(); // explicit user-present is a hard clear
                             }
                         }
                     },filter,Context.RECEIVER_NOT_EXPORTED);
                     enabled=true;
+                    try {
+                        android.hardware.display.DisplayManager dm=context.getSystemService(android.hardware.display.DisplayManager.class);
+                        if(dm!=null)dm.registerDisplayListener(new android.hardware.display.DisplayManager.DisplayListener(){
+                            @Override public void onDisplayAdded(int id){}
+                            @Override public void onDisplayRemoved(int id){if(id==Display.DEFAULT_DISPLAY)stop();}
+                            @Override public void onDisplayChanged(int id){
+                                if(id==Display.DEFAULT_DISPLAY&&!mainDisplayOn()){
+                                    // Stable DOZE/OFF never receives a video matte.
+                                    cancelExit();discardStartup();dropWarm();clear();
+                                }
+                            }
+                        },MAIN);
+                    }catch(RuntimeException error){Log.i(TAG,"VIDEO_TRANSITION_DISPLAY_LISTENER_UNAVAILABLE");}
                     try {
                         context.getContentResolver().registerContentObserver(VideoDepthBroker.URI,false,
                             new android.database.ContentObserver(MAIN) {
@@ -429,8 +500,7 @@ final class VideoDepthRuntime {
     }
     /** Pure display check, safe to call from a draw hook. Keyguard verified by scheduler. */
     static boolean drawable(View v) {
-        return displayEligible(v) && (warmValid()||startupValid()
-                ||(confirmedAt>0 && SystemClock.elapsedRealtime()-confirmedAt <= (staticPack?650:250)));
+        return displayEligible(v) && (warmValid()||startupValid()||confirmedFresh()||exitValid());
     }
     private static boolean displayEligible(View v) {
         Display d=v.getDisplay(); return enabled && v.isAttachedToWindow() && v.isShown()
@@ -501,27 +571,41 @@ final class VideoDepthRuntime {
         }
         return rendered;
     }
-    private static void clear() { confirmedAt=0; applied=false; for(View v:new ArrayList<>(CLOCKS)) DepthEffects.clearVideo(v); }
+    private static void clear() {
+        cancelExit();MAIN.removeCallbacks(FRAME_EXPIRE);
+        confirmedAt=0; applied=false;
+        for(View v:new ArrayList<>(CLOCKS)) DepthEffects.clearVideo(v);
+    }
     private static void suspendNative() {
+        boolean hold=beginExit();
         generation++;readyPulse=false;prewarmAttempted=false;discardStartup();dropWarm();warmAttempted=false;
-        MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;clear();
+        MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;
+        MAIN.removeCallbacks(FRAME_EXPIRE);confirmedAt=0;applied=false;
+        if(!hold)clear();
         // Keep the existing retry deadline and wake timestamp. Visibility
         // notifications or the bounded fallback can resume sampling.
         retryIfWaiting();
     }
-    private static void stop() {
+    private static void stopForSleep(){
+        boolean hold=beginExit();
+        resetScheduler();
+        if(!hold)clear();
+    }
+    private static void resetScheduler(){
         generation++; retryUntil=0;wakeAt=0;wakeProbeUntil=0;discardStartup();dropWarm();warmAttempted=false;
         wakeReported=nativeReported=prewarmAttempted=prepareReported=readyEventReported=staleReported=readyPulse=false;
-        MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;clear();
+        MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;
+        MAIN.removeCallbacks(FRAME_EXPIRE);confirmedAt=0;applied=false;
     }
+    private static void stop() {resetScheduler();clear();}
     private static void tick() {
         // Prepare the verified mask while the interactive lock screen is waking,
         // even before its clock view becomes visible. Never render in AOD.
-        if(!lockInteractive()) {dropWarm();discardStartup();clear(); retryIfWaiting(); return;}
+        if(!lockInteractive()) {dropWarm();discardStartup();clearUnlessExit(); retryIfWaiting(); return;}
         beginWake();tryWarm();
         boolean visible=anyEligible();
         if(!visible) {
-            clear();
+            clearUnlessExit();
             if(SystemClock.elapsedRealtime()>=retryUntil)return;
         }
         VideoPlaybackBridge bridge=VideoPlaybackBridge.activeBridge();
@@ -612,18 +696,27 @@ final class VideoDepthRuntime {
     private static void done(long token,DepthEffects.PreparedVideo frame,long delay) {
         inFlight=false;
         boolean pulse=readyPulse;readyPulse=false;
-        if(token!=generation) {clear(); if(lockInteractive())schedule(0);else retryIfWaiting(); return;}
+        if(token!=generation) {
+            // A stale callback may arrive after a new warm mask was attached.
+            // Never clear a newer generation's valid frame here.
+            if(!warmValid()&&!startupValid()&&!confirmedFresh())clearUnlessExit();
+            if(lockInteractive())schedule(0);else retryIfWaiting(); return;
+        }
         if(!anyEligible()) {
-            clear();
+            clearUnlessExit();
             if(pulse&&lockInteractive()&&SystemClock.elapsedRealtime()<retryUntil)schedule(0);
             else retryIfWaiting();
             return;
         }
         if(frame==null) {
-            if(!drawWarm()&&!drawStartup()){discardStartup();clear();}
+            if(!drawWarm()&&!drawStartup()&&!confirmedFresh()){
+                discardStartup();clearUnlessExit();
+            }
         } else {
-            dropWarm();discardStartup();
+            cancelExit();dropWarm();discardStartup();
             confirmedAt=SystemClock.elapsedRealtime();
+            MAIN.removeCallbacks(FRAME_EXPIRE);
+            MAIN.postDelayed(FRAME_EXPIRE,(staticPack?650:250)+1);
             try {
                 for(View v:new ArrayList<>(CLOCKS)) {
                     if(displayEligible(v) && compatible(v)) DepthEffects.applyVideo(v,frame); else DepthEffects.clearVideo(v);

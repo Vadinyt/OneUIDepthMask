@@ -11,6 +11,11 @@ public final class VideoWakePolicyTest {
         yes(VideoWakePolicy.afterReadyPulse(500,true,false)==0);
         yes(VideoWakePolicy.afterReadyPulse(80,true,true)==80);
         yes(VideoWakePolicy.afterReadyPulse(32,false,false)==32);
+        yes(VideoWakePolicy.exitValid(1350,1000));
+        yes(VideoWakePolicy.exitValid(1350,1349));
+        yes(!VideoWakePolicy.exitValid(1350,1350));
+        yes(!VideoWakePolicy.exitValid(1350,999));
+        yes(!VideoWakePolicy.exitValid(0,1000));
         yes(VideoWakePolicy.permitFresh(1000,1000));
         yes(VideoWakePolicy.permitFresh(1000,1801000));
         yes(!VideoWakePolicy.permitFresh(1000,1801001));

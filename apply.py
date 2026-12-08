@@ -61,6 +61,9 @@ def patch_depth(s):
         Entry previous = videoEntries.get(view);
         if (previous != null && previous.mask == prepared.mask()) return;
         videoEntries.put(view, new Entry(prepared));
+        // Reuse upstream geometry tracking. Parent RenderNode animation can
+        // move digits without rerecording the children's display lists.
+        DepthViewMotion.watch(view, true);
         invalidateTree(view);
         refreshNativeBlur(view);
     }
@@ -69,6 +72,9 @@ def patch_depth(s):
 
     static void clearVideo(View view) {
         if (videoEntries.remove(view) != null) {
+            Entry still = entries.get(view);
+            if (still == null || !still.runtimeMotion || !still.wholeDraw)
+                DepthViewMotion.watch(view, false);
             invalidateTree(view);
             refreshNativeBlur(view);
         }
@@ -79,7 +85,13 @@ def patch_depth(s):
         return video != null ? video : entries.get(view);
     }
 ''')
-    # Only the three draw hooks should select a dynamic override; static apply and editor code remain unchanged.
+    # The static-image disable path must not detach the independent video
+    # geometry observer while a video entry is installed.
+    if s.count('DepthViewMotion.watch(view, false);') != 3:
+        raise ValueError('Unexpected depth motion disable count')
+    s=s.replace('DepthViewMotion.watch(view, false);',
+                'DepthViewMotion.watch(view, hasVideo(view));')
+    # Only the three draw hooks should select a dynamic override.
     start=s.index('    static synchronized void install(XposedModule module)'); end=s.index('    private static Matrix visibleMask',start)
     section=s[start:end]
     if section.count('Entry entry = entries.get(view);')!=3: raise ValueError('Unexpected draw hook count')
