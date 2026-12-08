@@ -1,4 +1,4 @@
-# OneUIDepthMask v0.4.4 — native readiness callback
+# OneUIDepthMask v0.4.5 — provisional startup occlusion
 
 Unofficial modification of BlueOutside / Dressroom Advanced: https://github.com/BlueOutside/Dressroom-Advanced/tree/7580179633fb6942f689547d3805fd9241424b08 . Retains the upstream source-available license and attribution. Do not sell or paywall this derivative.
 
@@ -19,3 +19,7 @@ Version code 2004. The v0.4.2 device logs showed 1575/534/708 ms to mask submiss
 ## v0.4.4
 
 Version code 2005. Adds an optional passive hook on the exact native PlayerSession.onSurfaceAndPlayerReady(android.view.Surface) signature verified in the supplied firmware DEX. Signals are accepted only from the active session of the unique visible lock wallpaper engine on its worker. Readiness pulses expedite normal validated sampling; the existing polling path remains a fallback. Duplicate/home-engine visibility events no longer reset lock-screen timing. Transient native invisibility still clears the effect and invalidates outstanding work, but preserves wake timing while the device is interactive and locked. Stale prepared samples trigger a new position request without rendering outdated data. Diagnostics distinguish the readiness event, first successful position sample and stale samples. The native player is unchanged. No speculative first-frame mask, no AOD occlusion, no guaranteed instant render. On-device verification remains required. Public release unchanged.
+
+## v0.4.5
+
+Version code 2006. A verified cached first-sample matte may be rendered provisionally during the interactive lock-screen wake, before native playback position is ready. This is intentionally an approximation, not proof of the displayed video frame. It is limited to the first 1500 ms of wake and fresh source metadata (500 ms), cleared on source/crop change, visibility loss, disable/notification, screen-off/unlock, or native positions beyond 500 ms, and replaced by normal synchronized masks. No mask generation or provider transfer is initiated by the provisional path. If native source metadata arrives late or is unavailable, the original clock can still appear first. No hiding of the clock or changes to playback. Logs distinguish VIDEO_WAKE_STARTUP_DEPTH from VIDEO_WAKE_DEPTH_READY; neither measures actual screen presentation. Existing public release remains unchanged pending on-device verification.

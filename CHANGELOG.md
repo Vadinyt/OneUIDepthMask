@@ -2,6 +2,15 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
+## 0.4.5 — development build
+
+- Apply a bounded, source-verified cached first-sample matte before playback position is ready, when early metadata is available.
+- Transition to position-synchronized masks without intentionally hiding the clock.
+- Expire provisional occlusion on stale metadata, incompatible source/geometry, visibility loss or unsupported resumed playback.
+- Log provisional startup separately from synchronized application.
+
+Build 2006. The startup matte is an approximation and requires visual verification.
+
 ## 0.4.4 — development build
 
 - Observe Samsung's native surface/player readiness callback and expedite normal validated sampling.

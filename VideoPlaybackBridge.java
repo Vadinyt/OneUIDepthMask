@@ -215,7 +215,7 @@ final class VideoPlaybackBridge {
                         Object c = controller.get(current);
                         Object s = c == null ? null : session.get(c);
                         // Geometry and source may exist before the native session reports ready.
-                        // A negative position is metadata-only and must never be rendered.
+                        // A negative position is metadata-only; it can authorize a bounded source-verified provisional startup matte, never synchronized playback.
                         Object src = source.get(current);
                         Object loc = src == null ? null : location.get(src);
                         String path = videoFile.isInstance(loc) ? (String) filePath.get(loc) : null;

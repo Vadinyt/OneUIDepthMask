@@ -32,6 +32,15 @@ final class VideoDepthRuntime {
     private static String lastStatus = "", lastWorkerStatus = "";
     private static boolean applied;
     private static String lastSamplePath;
+    private static Rect lastSampleSurface;
+    private static int lastSampleWidth,lastSampleHeight;
+    // Main-thread provisional render state. Never survives a generation change.
+    private static DepthEffects.PreparedVideo startupFrame;
+    private static long startupSampleAt;
+    private static boolean startupReported;
+    private static final Runnable STARTUP_EXPIRE=()->{
+        if(startupFrame!=null&&!startupValid()){discardStartup();if(!applied)clear();}
+    };
     // Worker-owned after initial load. Configuration is immutable until SystemUI restart.
     private static Config config;
     private static VideoMaskPack pack;
@@ -106,6 +115,7 @@ final class VideoDepthRuntime {
         if(wakeAt==0){
             wakeAt=now;
             wakeReported=nativeReported=prewarmAttempted=prepareReported=readyEventReported=staleReported=readyPulse=false;
+            startupReported=false;discardStartup();
             Log.i(TAG,"VIDEO_WAKE_BEGIN");
         }
     }
@@ -191,7 +201,12 @@ final class VideoDepthRuntime {
                     try {
                         context.getContentResolver().registerContentObserver(VideoDepthBroker.URI,false,
                             new android.database.ContentObserver(MAIN) {
-                                @Override public void onChange(boolean selfChange) { poke(0); }
+                                @Override public void onChange(boolean selfChange) {
+                                    // Mode changes or broker notifications invalidate provisional state.
+                                    generation++;discardStartup();clear();prewarmAttempted=false;
+                                    IO.execute(AUTO::invalidateMode);
+                                    poke(0);
+                                }
                             });
                     } catch (RuntimeException error) { Log.i(TAG,"VIDEO_AUTO_OBSERVER_UNAVAILABLE"); }
                     poke(0);
@@ -203,7 +218,8 @@ final class VideoDepthRuntime {
     }
     /** Pure display check, safe to call from a draw hook. Keyguard verified by scheduler. */
     static boolean drawable(View v) {
-        return displayEligible(v) && confirmedAt>0 && SystemClock.elapsedRealtime()-confirmedAt <= (staticPack?650:250);
+        return displayEligible(v) && (startupValid()
+                ||(confirmedAt>0 && SystemClock.elapsedRealtime()-confirmedAt <= (staticPack?650:250)));
     }
     private static boolean displayEligible(View v) {
         Display d=v.getDisplay(); return enabled && v.isAttachedToWindow() && v.isShown()
@@ -244,23 +260,53 @@ final class VideoDepthRuntime {
         if(due>=scheduledAt)return;
         MAIN.removeCallbacks(TICK);scheduledAt=due;MAIN.postAtTime(TICK,due);
     }
+    private static boolean startupValid() {
+        return startupFrame!=null&&VideoWakePolicy.startupValid(wakeAt,startupSampleAt,SystemClock.elapsedRealtime());
+    }
+    private static void discardStartup() {
+        startupFrame=null;startupSampleAt=0;MAIN.removeCallbacks(STARTUP_EXPIRE);
+    }
+    private static void setStartup(DepthEffects.PreparedVideo frame,long sampledAt) {
+        discardStartup();
+        if(frame==null||!VideoWakePolicy.startupValid(wakeAt,sampledAt,SystemClock.elapsedRealtime()))return;
+        startupFrame=frame;startupSampleAt=sampledAt;
+        long expires=Math.min(wakeAt+VideoWakePolicy.WAKE_PROBE_MS,sampledAt+VideoWakePolicy.STARTUP_SAMPLE_MS);
+        MAIN.postDelayed(STARTUP_EXPIRE,Math.max(1,expires-SystemClock.elapsedRealtime()+1));
+    }
+    private static boolean drawStartup() {
+        if(!startupValid()||!lockInteractive())return false;
+        boolean rendered=false;
+        try {
+            for(View v:new ArrayList<>(CLOCKS)) {
+                if(displayEligible(v)&&compatible(v)){DepthEffects.applyVideo(v,startupFrame);rendered=true;}
+                else DepthEffects.clearVideo(v);
+            }
+            if(rendered&&!startupReported){
+                startupReported=true;
+                Log.i(TAG,"VIDEO_WAKE_STARTUP_DEPTH elapsedMs="+(SystemClock.elapsedRealtime()-wakeAt));
+            }
+        }catch(RuntimeException|LinkageError error){
+            discardStartup();clear();status("VIDEO_STARTUP_RENDER_ERROR");return false;
+        }
+        return rendered;
+    }
     private static void clear() { confirmedAt=0; applied=false; for(View v:new ArrayList<>(CLOCKS)) DepthEffects.clearVideo(v); }
     private static void suspendNative() {
-        generation++;readyPulse=false;prewarmAttempted=false;
+        generation++;readyPulse=false;prewarmAttempted=false;discardStartup();
         MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;clear();
         // Keep the existing retry deadline and wake timestamp. Visibility
         // notifications or the bounded fallback can resume sampling.
         retryIfWaiting();
     }
     private static void stop() {
-        generation++; retryUntil=0;wakeAt=0;wakeProbeUntil=0;
+        generation++; retryUntil=0;wakeAt=0;wakeProbeUntil=0;discardStartup();
         wakeReported=nativeReported=prewarmAttempted=prepareReported=readyEventReported=staleReported=readyPulse=false;
         MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;clear();
     }
     private static void tick() {
         // Prepare the verified mask while the interactive lock screen is waking,
         // even before its clock view becomes visible. Never render in AOD.
-        if(!lockInteractive()) {clear(); retryIfWaiting(); return;}
+        if(!lockInteractive()) {discardStartup();clear(); retryIfWaiting(); return;}
         beginWake();
         boolean visible=anyEligible();
         if(!visible) {
@@ -268,27 +314,46 @@ final class VideoDepthRuntime {
             if(SystemClock.elapsedRealtime()>=retryUntil)return;
         }
         VideoPlaybackBridge bridge=VideoPlaybackBridge.activeBridge();
-        if(bridge==null) {status("VIDEO_WAIT_BRIDGE"); clear(); schedule(retryDelay(500)); return;}
+        if(bridge==null) {status("VIDEO_WAIT_BRIDGE"); discardStartup();clear(); schedule(retryDelay(500)); return;}
         inFlight=true; long token=generation;
         bridge.request(MAIN, sample -> {
             if(token!=generation || !lockInteractive()) {done(token,null,250); return;}
             if(sample==null) {status("VIDEO_WAIT_NATIVE_SAMPLE"); done(token,null,retryDelay(250)); return;}
-            if(!sample.sourcePath().equals(lastSamplePath)) {clear();prewarmAttempted=false;}
-            lastSamplePath=sample.sourcePath();
+            if(!sample.sourcePath().equals(lastSamplePath)||!sample.visibleSurface().equals(lastSampleSurface)
+                    ||sample.videoWidth()!=lastSampleWidth||sample.videoHeight()!=lastSampleHeight) {
+                discardStartup();clear();prewarmAttempted=false;
+            }
+            lastSamplePath=sample.sourcePath();lastSampleSurface=new Rect(sample.visibleSurface());
+            lastSampleWidth=sample.videoWidth();lastSampleHeight=sample.videoHeight();
             if(!sample.hasPosition()) {
                 status("VIDEO_WAIT_PLAYER_READY");
-                if(prewarmAttempted){done(token,null,retryDelay(250));return;}
-                prewarmAttempted=true;
-                final long started=SystemClock.elapsedRealtime();
+                long now=SystemClock.elapsedRealtime();
+                // Refresh the verified source metadata while the bounded startup
+                // approximation is active; do not generate or poll new packs.
+                if(nativeReported||!VideoWakePolicy.startupWindow(wakeAt,now)
+                        ||(prewarmAttempted&&startupFrame==null)){
+                    done(token,null,retryDelay(250));return;
+                }
+                boolean first=!prewarmAttempted;prewarmAttempted=true;
+                final long started=now;
                 IO.execute(()->{
-                    try{AUTO.prewarm(context,sample,displayWidth(),displayHeight());}
+                    DepthEffects.PreparedVideo result=null;
+                    try{result=AUTO.startup(context,sample,displayWidth(),displayHeight());}
                     catch(Exception|LinkageError e){workerStatus("VIDEO_PREWARM_ERROR "+e.getClass().getSimpleName());}
+                    DepthEffects.PreparedVideo frame=result;
                     MAIN.post(()->{
-                        if(token==generation)Log.i(TAG,"VIDEO_WAKE_PREWARM workerMs="+(SystemClock.elapsedRealtime()-started));
-                        done(token,null,0);
+                        if(token==generation){
+                            setStartup(frame,sample.sampledAtMs());
+                            if(first)Log.i(TAG,"VIDEO_WAKE_PREWARM workerMs="+(SystemClock.elapsedRealtime()-started));
+                        }
+                        done(token,null,retryDelay(80));
                     });
                 });
                 return;
+            }
+            // An unexpectedly resumed position must not use a first-frame matte.
+            if(sample.positionMs()>VideoWakePolicy.STARTUP_MAX_POSITION_MS){
+                discardStartup();if(!applied)clear();
             }
             if(!nativeReported&&wakeAt>0){
                 nativeReported=true;
@@ -334,8 +399,10 @@ final class VideoDepthRuntime {
             else retryIfWaiting();
             return;
         }
-        if(frame==null) clear();
-        else {
+        if(frame==null) {
+            if(!drawStartup()){discardStartup();clear();}
+        } else {
+            discardStartup();
             confirmedAt=SystemClock.elapsedRealtime();
             try {
                 for(View v:new ArrayList<>(CLOCKS)) {

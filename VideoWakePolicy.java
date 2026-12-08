@@ -3,6 +3,15 @@ package dev.denver.dressroomadvanced;
 final class VideoWakePolicy {
     static final long WAKE_PROBE_MS=1500;
     private static final long FAST_RETRY_MS=32;
+    static final long STARTUP_SAMPLE_MS=500;
+    static final int STARTUP_MAX_POSITION_MS=500;
+    static boolean startupWindow(long wakeAt,long now){
+        return wakeAt>0&&now>=wakeAt&&now-wakeAt<WAKE_PROBE_MS;
+    }
+    static boolean startupValid(long wakeAt,long sampledAt,long now){
+        return startupWindow(wakeAt,now)&&sampledAt>=wakeAt&&now>=sampledAt
+                &&now-sampledAt<=STARTUP_SAMPLE_MS;
+    }
     static long retry(long now,long wakeAt,long steady) {
         if(wakeAt>0&&now>=wakeAt&&now-wakeAt<WAKE_PROBE_MS)
             return Math.min(steady,FAST_RETRY_MS);

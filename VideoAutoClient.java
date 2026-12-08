@@ -31,6 +31,7 @@ final class VideoAutoClient {
         }
         return mode;
     }
+    void invalidateMode(){modeAt=0;}
     boolean isStatic(){return pack!=null&&pack.unique==1;}
     private void resetPack() {
         if(pack!=null)try{pack.close();}catch(IOException ignored){}
@@ -74,14 +75,17 @@ final class VideoAutoClient {
         }
         return mapped;
     }
-    /** Prewarm only an existing verified cache. Never submit detection or render
-     * an assumed first frame while the player has not reported its position. */
-    void prewarm(Context c,VideoPlaybackBridge.Sample sample,int dw,int dh)throws Exception {
-        if(mode(c)!=1)return;
+    /** Verified source/crop only. The first sampled mask is a provisional
+     * startup approximation, not a confirmed playback position. No detection
+     * or provider pack transfer is initiated by this path. */
+    DepthEffects.PreparedVideo startup(Context c,VideoPlaybackBridge.Sample sample,int dw,int dh)throws Exception {
+        if(mode(c)!=1)return null;
         Rect mapped=ensureLocal(c,sample,dw,dh);
-        if(mapped!=null&&pack!=null&&sha.equals(packSha)){
-            if(prepare(pack.firstMask(),mapped)!=null)log("VIDEO_AUTO_FIRST_MASK_PREPARED");
-        }
+        if(mapped==null||pack==null||!sha.equals(packSha)
+                ||pack.width!=sample.videoWidth()||pack.height!=sample.videoHeight())return null;
+        DepthEffects.PreparedVideo first=prepare(pack.firstMask(),mapped);
+        if(first!=null)log("VIDEO_AUTO_FIRST_MASK_PREPARED");
+        return first;
     }
     DepthEffects.PreparedVideo select(Context c,VideoPlaybackBridge.Sample sample,int dw,int dh)throws Exception {
         if(!sample.hasPosition())return null;
