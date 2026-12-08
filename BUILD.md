@@ -1,4 +1,4 @@
-# OneUIDepthMask v0.4.6 — warm wake cache
+# OneUIDepthMask v0.4.7 — prevalidated wake permit
 
 Unofficial modification of BlueOutside / Dressroom Advanced: https://github.com/BlueOutside/Dressroom-Advanced/tree/7580179633fb6942f689547d3805fd9241424b08 . Retains the upstream source-available license and attribution. Do not sell or paywall this derivative.
 
@@ -27,3 +27,7 @@ Version code 2006. A verified cached first-sample matte may be rendered provisio
 ## v0.4.6
 
 Version code 2007. Retains a bounded prepared first mask after an automatically verified synchronized sample, paired with a positive stable Android lock-wallpaper ID, source file metadata and native geometry. On subsequent wakes, rechecks lock wallpaper ID, file length/mtime and automatic mode off-main, independent of player readiness. A compatible visible clock can receive this approximation before native position is known. A pre-draw listener attaches the already validated warm matte to a new clock without blocking traversal. The first sampled mask is still approximate, and wallpaper-ID availability, first displayed frame, actual rendering and latency require device testing. Warm rendering expires within 1.5 s, and source/geometry changes, wallpaper broadcasts, broker notifications, unlock and screen-off clear or invalidate it. No persistent cross-process warm snapshot, no background polling while asleep, no hiding the clock. Cold first wake still uses the normal path. VIDEO_WAKE_FIRST_PREDRAW measures pre-draw, not display presentation. Public release unchanged.
+
+## v0.4.7
+
+Version code 2008. The v0.4.6 logs confirmed nine warm-depth activations (median 157 ms), but no first pre-draw was depth-ready. The new fast path arms an observed warm snapshot once prepared and refreshes the permit on screen-off. The permit is valid for at most 30 minutes and only for the already SHA-verified source, cached first mask and known wallpaper ID/geometry. A source-parent FileObserver, wallpaper-change broadcast and registered broker mode observer invalidate it. FileObserver delivery is best effort; the fast path is deliberately provisional, not proof of the current frame or identity at the exact draw instant. Every wake rechecks wallpaper ID, file length/mtime and mode on an independent identity worker, and immediately invalidates on disagreement. No polling in sleep, no blocking pre-draw or clock hiding. The existing 1.5 s approximation and native sample/source checks remain. No fast path if the permit is unavailable/expired; cold wake remains unchanged. First-pre-draw diagnostic now checks that the actual view has a video entry. Visual and device validation required; public release unchanged.

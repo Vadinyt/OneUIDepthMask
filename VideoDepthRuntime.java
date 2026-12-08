@@ -22,6 +22,10 @@ final class VideoDepthRuntime {
     private static final ExecutorService IO = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r,"OneUI-video-depth"); t.setDaemon(true); return t;
     });
+    // Identity checks must not queue behind decoding, hashing or mask preparation.
+    private static final ExecutorService WARM_IO=Executors.newSingleThreadExecutor(r->{
+        Thread t=new Thread(r,"OneUI-warm-identity");t.setDaemon(true);return t;
+    });
     private static Context context;
     private static boolean initialized, loading, enabled, inFlight;
     private static long generation;
@@ -45,8 +49,73 @@ final class VideoDepthRuntime {
     private static WarmFrame warmFrame;
     private static long wallpaperEpoch;
     private static boolean warmPending,warmAttempted,firstDrawReported;
-    private static boolean warmApplied;
-    private static long warmExpiry;
+    private static boolean warmApplied,warmFromPermit,warmArmPending,modeObserverReady;
+    private static long warmExpiry,armedAt;
+    private static WarmGuard warmGuard;
+    // Event-driven invalidation: no background polling or keeping the player awake.
+    private static final class WarmGuard {
+        final WarmFrame candidate;
+        final java.util.concurrent.atomic.AtomicBoolean invalid=new java.util.concurrent.atomic.AtomicBoolean();
+        final FileObserver observer;
+        WarmGuard(WarmFrame candidate) throws IOException {
+            this.candidate=candidate;
+            File file=new File(candidate.path()),parent=file.getParentFile();
+            if(parent==null||!parent.isDirectory()||!file.isFile())throw new IOException("Missing wallpaper");
+            observer=new FileObserver(parent,FileObserver.MODIFY|FileObserver.CLOSE_WRITE
+                    |FileObserver.ATTRIB|FileObserver.MOVED_FROM|FileObserver.MOVED_TO
+                    |FileObserver.CREATE|FileObserver.DELETE|FileObserver.DELETE_SELF|FileObserver.MOVE_SELF){
+                @Override public void onEvent(int event,String name){
+                    if(file.getName().equals(name)||(event&(FileObserver.DELETE_SELF|FileObserver.MOVE_SELF))!=0){
+                        invalid.set(true);
+                        MAIN.post(()->{
+                            if(warmGuard==WarmGuard.this&&warmFrame==candidate){
+                                forgetWarm();discardStartup();clear();poke(0);
+                                Log.i(TAG,"VIDEO_WARM_FILE_CHANGED");
+                            }
+                        });
+                    }
+                }
+            };
+            observer.startWatching();
+        }
+        void close(){invalid.set(true);observer.stopWatching();}
+    }
+    private static boolean identityMatches(WarmFrame candidate) {
+        try {
+            File file=new File(candidate.path());
+            return VideoDepthBroker.readMode(context)==1&&lockWallpaperId()==candidate.wallpaperId()
+                    &&file.length()==candidate.length()&&file.lastModified()==candidate.modified();
+        }catch(Exception|LinkageError unavailable){return false;}
+    }
+    private static void armWarm(){
+        if(!modeObserverReady||warmFrame==null||warmArmPending)return;
+        WarmFrame candidate=warmFrame;WarmGuard existing=warmGuard;long epoch=wallpaperEpoch;
+        warmArmPending=true;
+        WARM_IO.execute(()->{
+            WarmGuard guard=existing;
+            boolean ok=false;
+            try {
+                if(guard==null||guard.invalid.get())guard=new WarmGuard(candidate);
+                ok=!guard.invalid.get()&&identityMatches(candidate)&&!guard.invalid.get();
+            }catch(Exception|LinkageError ignored){}
+            if(!ok&&guard!=null)guard.invalid.set(true);
+            final WarmGuard result=guard;final boolean verified=ok;final long when=SystemClock.elapsedRealtime();
+            MAIN.post(()->{
+                if(epoch!=wallpaperEpoch||candidate!=warmFrame){
+                    if(result!=null&&result!=warmGuard)result.close();
+                    return;
+                }
+                warmArmPending=false;
+                if(!verified||result==null||result.invalid.get()){
+                    if(result!=null&&result!=warmGuard)result.close();
+                    forgetWarm();discardStartup();clear();Log.i(TAG,"VIDEO_WARM_ARM_REJECTED");return;
+                }
+                if(warmGuard!=null&&warmGuard!=result)warmGuard.close();
+                warmGuard=result;armedAt=when;
+                Log.i(TAG,"VIDEO_WARM_ARMED");
+            });
+        });
+    }
     private static final Runnable WARM_EXPIRE=()->{
         if(warmApplied&&SystemClock.elapsedRealtime()>=warmExpiry){
             warmApplied=false;if(!applied)clear();
@@ -59,36 +128,46 @@ final class VideoDepthRuntime {
         }catch(RuntimeException|LinkageError unavailable){return -1;}
     }
     private static void forgetWarm(){
-        wallpaperEpoch++;warmFrame=null;warmPending=false;warmAttempted=false;
+        wallpaperEpoch++;warmFrame=null;warmPending=false;warmAttempted=false;warmArmPending=false;armedAt=0;
+        if(warmGuard!=null){warmGuard.close();warmGuard=null;}
         dropWarm();
     }
     private static void dropWarm(){
-        warmApplied=false;warmExpiry=0;MAIN.removeCallbacks(WARM_EXPIRE);
+        warmApplied=false;warmFromPermit=false;warmExpiry=0;MAIN.removeCallbacks(WARM_EXPIRE);
     }
     private static boolean warmValid(){
-        return warmApplied&&warmFrame!=null&&VideoWakePolicy.warmWindow(wakeAt,SystemClock.elapsedRealtime(),warmExpiry);
+        return warmApplied&&warmFrame!=null
+                &&(!warmFromPermit||(warmGuard!=null&&!warmGuard.invalid.get()))
+                &&VideoWakePolicy.warmWindow(wakeAt,SystemClock.elapsedRealtime(),warmExpiry);
+    }
+    private static void activateWarm(boolean fromPermit){
+        if(!VideoWakePolicy.startupWindow(wakeAt,SystemClock.elapsedRealtime()))return;
+        warmApplied=true;warmFromPermit=fromPermit;warmExpiry=wakeAt+VideoWakePolicy.WAKE_PROBE_MS;
+        MAIN.removeCallbacks(WARM_EXPIRE);
+        MAIN.postDelayed(WARM_EXPIRE,Math.max(1,warmExpiry-SystemClock.elapsedRealtime()+1));
+        drawWarm();
     }
     private static void tryWarm(){
-        if(warmAttempted||warmFrame==null||applied||!lockInteractive())return;
-        if(!VideoWakePolicy.startupWindow(wakeAt,SystemClock.elapsedRealtime()))return;
+        if(warmAttempted||warmFrame==null||applied||wakeReported||nativeReported||!lockInteractive())return;
+        long now=SystemClock.elapsedRealtime();
+        if(!VideoWakePolicy.startupWindow(wakeAt,now))return;
         warmAttempted=true;
         WarmFrame candidate=warmFrame;long token=generation,epoch=wallpaperEpoch;
-        IO.execute(()->{
-            boolean ok=false;
-            try{
-                File file=new File(candidate.path());
-                ok=AUTO.mode(context)==1&&lockWallpaperId()==candidate.wallpaperId()
-                        &&file.length()==candidate.length()&&file.lastModified()==candidate.modified();
-            }catch(RuntimeException|LinkageError ignored){}
-            final boolean match=ok;
+        // A recently armed, observed snapshot can be used provisionally now.
+        // Revalidate the actual ID/mode/file asynchronously in every case.
+        if(modeObserverReady&&warmGuard!=null&&warmGuard.candidate==candidate
+                &&!warmGuard.invalid.get()&&VideoWakePolicy.permitFresh(armedAt,now)){
+            activateWarm(true);
+            Log.i(TAG,"VIDEO_WAKE_ARMED_FAST_PATH elapsedMs="+(SystemClock.elapsedRealtime()-wakeAt));
+        }
+        WARM_IO.execute(()->{
+            final boolean match=identityMatches(candidate);
             MAIN.post(()->{
-                if(token!=generation||epoch!=wallpaperEpoch||candidate!=warmFrame||applied||!lockInteractive())return;
-                if(!match){forgetWarm();clear();Log.i(TAG,"VIDEO_WAKE_WARM_REJECTED");return;}
+                if(epoch!=wallpaperEpoch||candidate!=warmFrame)return;
+                if(!match){forgetWarm();discardStartup();clear();Log.i(TAG,"VIDEO_WAKE_WARM_REJECTED");poke(0);return;}
+                if(token!=generation||applied||nativeReported||wakeReported||!lockInteractive())return;
                 if(!VideoWakePolicy.startupWindow(wakeAt,SystemClock.elapsedRealtime()))return;
-                warmApplied=true;warmExpiry=wakeAt+VideoWakePolicy.WAKE_PROBE_MS;
-                MAIN.removeCallbacks(WARM_EXPIRE);
-                MAIN.postDelayed(WARM_EXPIRE,Math.max(1,warmExpiry-SystemClock.elapsedRealtime()+1));
-                drawWarm();
+                activateWarm(false);
             });
         });
     }
@@ -133,7 +212,7 @@ final class VideoDepthRuntime {
                 warmPending=false;
                 if(result!=null){
                     warmFrame=result;
-                    Log.i(TAG,"VIDEO_WARM_CACHE_READY");
+                    Log.i(TAG,"VIDEO_WARM_CACHE_READY");armWarm();
                 }
             });
         });
@@ -265,7 +344,8 @@ final class VideoDepthRuntime {
                 @Override public boolean onPreDraw(){
                 View v=clockRef.get();
                 if(v==null){if(observer.isAlive())observer.removeOnPreDrawListener(this);return true;}
-                if(displayEligible(v)&&compatible(v)&&lockInteractive()){
+                if((!firstDrawReported||(warmValid()&&!applied))&&displayEligible(v)&&compatible(v)&&lockInteractive()){
+                    beginWake();tryWarm();
                     if(warmValid()&&!applied){
                         try{DepthEffects.applyVideo(v,warmFrame.frame());}
                         catch(RuntimeException|LinkageError failure){dropWarm();clear();}
@@ -273,7 +353,7 @@ final class VideoDepthRuntime {
                     if(!firstDrawReported&&wakeAt>0){
                         firstDrawReported=true;
                         Log.i(TAG,"VIDEO_WAKE_FIRST_PREDRAW elapsedMs="+(SystemClock.elapsedRealtime()-wakeAt)
-                                +" depthReady="+drawable(v));
+                                +" depthReady="+(DepthEffects.hasVideo(v)&&drawable(v)));
                     }
                 }
                 return true;
@@ -320,7 +400,11 @@ final class VideoDepthRuntime {
                             String action=intent.getAction();
                             if(Intent.ACTION_WALLPAPER_CHANGED.equals(action)){
                                 generation++;forgetWarm();discardStartup();clear();prewarmAttempted=false;poke(0);
-                            }else if(Intent.ACTION_SCREEN_ON.equals(action)) screenOn(); else stop();
+                            }else if(Intent.ACTION_SCREEN_ON.equals(action)) screenOn();
+                            else {
+                                stop();
+                                if(Intent.ACTION_SCREEN_OFF.equals(action))armWarm();
+                            }
                         }
                     },filter,Context.RECEIVER_NOT_EXPORTED);
                     enabled=true;
@@ -334,6 +418,7 @@ final class VideoDepthRuntime {
                                     poke(0);
                                 }
                             });
+                        modeObserverReady=true;
                     } catch (RuntimeException error) { Log.i(TAG,"VIDEO_AUTO_OBSERVER_UNAVAILABLE"); }
                     poke(0);
                     if (available) Log.i(TAG,"VIDEO_DEPTH_PACK_READY");
@@ -486,7 +571,7 @@ final class VideoDepthRuntime {
             }
             // An unexpectedly resumed position must not use a first-frame matte.
             if(sample.positionMs()>VideoWakePolicy.STARTUP_MAX_POSITION_MS){
-                dropWarm();discardStartup();if(!applied)clear();
+                dropWarm();discardStartup();warmAttempted=true;if(!applied)clear();
             }
             if(!nativeReported&&wakeAt>0){
                 nativeReported=true;

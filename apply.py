@@ -65,6 +65,8 @@ def patch_depth(s):
         refreshNativeBlur(view);
     }
 
+    static boolean hasVideo(View view) { return videoEntries.containsKey(view); }
+
     static void clearVideo(View view) {
         if (videoEntries.remove(view) != null) {
             invalidateTree(view);

@@ -2,6 +2,16 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
+## 0.4.7 — development build
+
+- Arm the verified warm snapshot before wake and refresh on screen-off.
+- Use an event-invalidated provisional permit for immediate first pre-draw, with a 30-minute maximum age.
+- Recheck identity on a separate worker without waiting behind mask decoding.
+- Verify that the actual clock view contains a depth entry in the first pre-draw diagnostic.
+- Preserve the bounded provisional window and native playback synchronization.
+
+Build 2008. Experimental; first-frame alignment and actual device behavior remain unverified.
+
 ## 0.4.6 — development build
 
 - Retain a bounded prepared startup matte associated with the verified video and Android lock-wallpaper ID.

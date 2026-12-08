@@ -5,6 +5,11 @@ final class VideoWakePolicy {
     private static final long FAST_RETRY_MS=32;
     static final long STARTUP_SAMPLE_MS=500;
     static final int STARTUP_MAX_POSITION_MS=500;
+    // A permit is only a provisional fast path; every wake still revalidates.
+    static final long PERMIT_MAX_MS=30L*60*1000;
+    static boolean permitFresh(long verifiedAt,long now){
+        return verifiedAt>0&&now>=verifiedAt&&now-verifiedAt<=PERMIT_MAX_MS;
+    }
     static boolean warmWindow(long wakeAt,long now,long expires){
         return startupWindow(wakeAt,now)&&now<expires;
     }
