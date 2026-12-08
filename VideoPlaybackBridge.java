@@ -34,7 +34,9 @@ final class VideoPlaybackBridge {
     private final Class<?> videoFile;
     private final Method ready, released, position, surfaceRect;
     record Sample(int positionMs, int videoWidth, int videoHeight,
-                  Rect visibleSurface, String sourcePath, long sampledAtMs) {}
+                  Rect visibleSurface, String sourcePath, long sampledAtMs) {
+        boolean hasPosition() { return positionMs >= 0; }
+    }
 
     private static Field field(Class<?> owner, String name, Class<?> type) throws Exception {
         Field f = owner.getDeclaredField(name);
@@ -123,7 +125,7 @@ final class VideoPlaybackBridge {
                 || VideoDepthRuntime.renderEnabled()) return;
         request(PROBE_MAIN, sample -> {
             if (token != probeGeneration || VideoDepthRuntime.renderEnabled()) return;
-            if (sample != null) {
+            if (sample != null && sample.hasPosition()) {
                 probeSucceeded = true;
                 Rect r = sample.visibleSurface();
                 // No paths or media contents in logs. The surface rectangle is not a source crop.
@@ -150,13 +152,16 @@ final class VideoPlaybackBridge {
         if (engine == null) { pending.set(false); destination.post(() -> callback.accept(null)); return; }
         WeakReference<Object> ref = new WeakReference<>(engine);
         AtomicBoolean completed = new AtomicBoolean();
+        final Runnable[] timeout = new Runnable[1];
         Consumer<Sample> finish = sample -> {
             if (!completed.compareAndSet(false, true)) return;
+            destination.removeCallbacks(timeout[0]);
             pending.set(false);
             destination.post(() -> callback.accept(sample));
         };
-        // Bound each request even if native handler quits or stalls.
-        if (!destination.postDelayed(() -> finish.accept(null), 250)) { pending.set(false); return; }
+        // Cancel completed requests' timeouts to reduce wake-time main queue traffic.
+        timeout[0] = () -> finish.accept(null);
+        if (!destination.postDelayed(timeout[0], 250)) { pending.set(false); return; }
         try {
             Handler worker = (Handler) handler.get(engine);
             if (worker == null || !worker.post(() -> {
@@ -166,17 +171,22 @@ final class VideoPlaybackBridge {
                     if (current != null && current == uniqueVisible() && !completed.get()) {
                         Object c = controller.get(current);
                         Object s = c == null ? null : session.get(c);
-                        if (s != null && (boolean) ready.invoke(s) && !(boolean) released.invoke(s)) {
-                            int ms = (int) position.invoke(s);
-                            Point dimensions = (Point) size.get(current);
-                            Rect rect = (Rect) surfaceRect.invoke(current);
-                            Object src = source.get(current);
-                            Object loc = src == null ? null : location.get(src);
-                            String path = videoFile.isInstance(loc) ? (String) filePath.get(loc) : null;
-                            if (path != null && !path.isEmpty() && ms >= 0 && dimensions != null && dimensions.x > 0 && dimensions.y > 0
-                                    && rect != null && !rect.isEmpty() && s == session.get(c)
-                                    && current == uniqueVisible())
-                                sample = new Sample(ms, dimensions.x, dimensions.y, new Rect(rect), path, SystemClock.elapsedRealtime());
+                        // Geometry and source may exist before the native session reports ready.
+                        // A negative position is metadata-only and must never be rendered.
+                        Object src = source.get(current);
+                        Object loc = src == null ? null : location.get(src);
+                        String path = videoFile.isInstance(loc) ? (String) filePath.get(loc) : null;
+                        Point dimensions = (Point) size.get(current);
+                        Rect rect = (Rect) surfaceRect.invoke(current);
+                        if(src != null && which.getInt(src)==6 && path!=null && !path.isEmpty()
+                                && dimensions!=null && dimensions.x>0 && dimensions.y>0
+                                && rect!=null && !rect.isEmpty()) {
+                            int ms=-1;
+                            if(s!=null && (boolean)ready.invoke(s) && !(boolean)released.invoke(s))
+                                ms=(int)position.invoke(s);
+                            if(src==source.get(current) && current==uniqueVisible()
+                                    && (c==null||s==session.get(c)))
+                                sample=new Sample(ms,dimensions.x,dimensions.y,new Rect(rect),path,SystemClock.elapsedRealtime());
                         }
                     }
                 } catch (Exception | LinkageError ignored) { }

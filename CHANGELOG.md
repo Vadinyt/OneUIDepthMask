@@ -2,6 +2,15 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
+## 0.4.3 — development build
+
+- Prime the local mask archive index before the first native playback sample.
+- Allow metadata-only preparation of a matching cached first mask before player readiness, without speculative rendering.
+- Cancel completed sample request timeout callbacks.
+- Log native readiness, prewarm time and mask preparation latency separately.
+
+Build 2004. Device validation required.
+
 ## 0.4.2 — development build
 
 - Remove fixed 100–150 ms wake delays and prevent later scheduling events from postponing an earlier sample.

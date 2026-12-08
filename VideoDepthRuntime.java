@@ -27,7 +27,7 @@ final class VideoDepthRuntime {
     private static long generation;
     private static long confirmedAt, retryUntil, wakeAt, wakeProbeUntil;
     private static long scheduledAt=Long.MAX_VALUE;
-    private static boolean wakeReported;
+    private static boolean wakeReported,nativeReported,prewarmAttempted,prepareReported;
     private static long nextHashAttempt;
     private static String lastStatus = "", lastWorkerStatus = "";
     private static boolean applied;
@@ -86,7 +86,10 @@ final class VideoDepthRuntime {
     }
     private static void beginWake() {
         long now=SystemClock.elapsedRealtime();
-        if(wakeAt==0){wakeAt=now;wakeReported=false;Log.i(TAG,"VIDEO_WAKE_BEGIN");}
+        if(wakeAt==0){
+            wakeAt=now;wakeReported=nativeReported=prewarmAttempted=prepareReported=false;
+            Log.i(TAG,"VIDEO_WAKE_BEGIN");
+        }
     }
     private static void screenOn() {
         beginWake();
@@ -152,6 +155,9 @@ final class VideoDepthRuntime {
                 if(pack!=null) try {pack.close();}catch(IOException ignored){}
                 pack=null; config=null; Log.i(TAG,"VIDEO_LEGACY_PACK_UNAVAILABLE: "+e.getClass().getSimpleName());
             }
+            // Prime the on-disk ZIP index before the first native sample. Source
+            // validation and real playback position remain mandatory for rendering.
+            try{AUTO.primeLocal(context);}catch(RuntimeException|LinkageError ignored){}
             final boolean available = ok;
             MAIN.post(() -> {
                 loading=false; initialized=true;
@@ -241,13 +247,40 @@ final class VideoDepthRuntime {
         bridge.request(MAIN, sample -> {
             if(token!=generation || !lockInteractive()) {done(token,null,250); return;}
             if(sample==null) {status("VIDEO_WAIT_NATIVE_SAMPLE"); done(token,null,retryDelay(250)); return;}
-            if(!sample.sourcePath().equals(lastSamplePath)) clear();
+            if(!sample.sourcePath().equals(lastSamplePath)) {clear();prewarmAttempted=false;}
             lastSamplePath=sample.sourcePath();
+            if(!sample.hasPosition()) {
+                status("VIDEO_WAIT_PLAYER_READY");
+                if(prewarmAttempted){done(token,null,retryDelay(250));return;}
+                prewarmAttempted=true;
+                final long started=SystemClock.elapsedRealtime();
+                IO.execute(()->{
+                    try{AUTO.prewarm(context,sample,displayWidth(),displayHeight());}
+                    catch(Exception|LinkageError e){workerStatus("VIDEO_PREWARM_ERROR "+e.getClass().getSimpleName());}
+                    MAIN.post(()->{
+                        if(token==generation)Log.i(TAG,"VIDEO_WAKE_PREWARM workerMs="+(SystemClock.elapsedRealtime()-started));
+                        done(token,null,0);
+                    });
+                });
+                return;
+            }
+            if(!nativeReported&&wakeAt>0){
+                nativeReported=true;
+                Log.i(TAG,"VIDEO_WAKE_NATIVE_READY elapsedMs="+(SystemClock.elapsedRealtime()-wakeAt)
+                        +" positionMs="+sample.positionMs());
+            }
             IO.execute(() -> {
+                long started=SystemClock.elapsedRealtime();
                 DepthEffects.PreparedVideo result=null;
                 try {result=select(sample);} catch(Exception | LinkageError e) { workerStatus("VIDEO_SELECT_ERROR " + e.getClass().getSimpleName()); }
                 DepthEffects.PreparedVideo frame=result;
+                long workerMs=SystemClock.elapsedRealtime()-started;
                 MAIN.post(() -> {
+                    if(token==generation&&frame!=null&&!prepareReported&&wakeAt>0){
+                        prepareReported=true;
+                        Log.i(TAG,"VIDEO_WAKE_MASK_PREPARED elapsedMs="+(SystemClock.elapsedRealtime()-wakeAt)
+                                +" workerMs="+workerMs);
+                    }
                     // A slow cache load must not display an outdated temporal mask.
                     boolean fresh=VideoWakePolicy.fresh(sample.sampledAtMs(),SystemClock.elapsedRealtime(),staticPack);
                     done(token,fresh?frame:null,frame==null||!fresh

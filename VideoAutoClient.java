@@ -15,7 +15,7 @@ final class VideoAutoClient {
     private String path, sha, packSha, status="";
     private long size, changed;
     private Rect crop;
-    private VideoMaskPack pack;
+    private VideoMaskPack pack, primedPack;
     private DepthEffects.PreparedVideo prepared;
     private int id=-1;
     private final java.util.LinkedHashMap<Integer,DepthEffects.PreparedVideo> preparedCache=new java.util.LinkedHashMap<>(8,0.75f,true);
@@ -36,7 +36,15 @@ final class VideoAutoClient {
         if(pack!=null)try{pack.close();}catch(IOException ignored){}
         pack=null;packSha=null;prepared=null;id=-1;crop=null;preparedCache.clear();cacheBytes=0;
     }
-    DepthEffects.PreparedVideo select(Context c,VideoPlaybackBridge.Sample sample,int dw,int dh)throws Exception {
+    /** Open only the ZIP index ahead of playback; never trust it until source SHA-256 matches. */
+    void primeLocal(Context c) {
+        if(primedPack!=null || pack!=null)return;
+        File cached=new File(new File(c.getFilesDir(),"oneui-video-auto"),"active.zip");
+        if(!cached.isFile()||cached.length()>VideoDepthBroker.MAX_PACK)return;
+        try{primedPack=new VideoMaskPack(cached);log("VIDEO_AUTO_CACHE_PRIMED");}
+        catch(IOException invalid){log("VIDEO_AUTO_LOCAL_CACHE_INVALID");}
+    }
+    private Rect ensureLocal(Context c,VideoPlaybackBridge.Sample sample,int dw,int dh)throws Exception {
         Rect mapped=VideoAutoGeometry.crop(sample.videoWidth(),sample.videoHeight(),dw,dh,sample.visibleSurface());
         if(mapped==null){log("VIDEO_AUTO_GEOMETRY_UNSUPPORTED");return null;}
         File file=new File(sample.sourcePath());long n=file.length(),m=file.lastModified(),now=SystemClock.elapsedRealtime();
@@ -56,16 +64,31 @@ final class VideoAutoClient {
         // Reopen the already copied SystemUI cache after process restart or a
         // source switch, only after validating the installed video's SHA-256.
         if(!sha.equals(packSha)&&pollAt==0) {
-            File cached=new File(new File(c.getFilesDir(),"oneui-video-auto"),"active.zip");
-            if(cached.isFile()&&cached.length()<=VideoDepthBroker.MAX_PACK) {
-                try {
-                    VideoMaskPack candidate=new VideoMaskPack(cached);
-                    if(sha.equals(candidate.sha256)&&candidate.width==sample.videoWidth()&&candidate.height==sample.videoHeight()){
-                        resetPack();pack=candidate;packSha=sha;log("VIDEO_AUTO_LOCAL_CACHE_HIT");
-                    } else candidate.close();
-                }catch(IOException invalid){log("VIDEO_AUTO_LOCAL_CACHE_INVALID");}
+            primeLocal(c);
+            if(primedPack!=null) {
+                VideoMaskPack candidate=primedPack;primedPack=null;
+                if(sha.equals(candidate.sha256)&&candidate.width==sample.videoWidth()&&candidate.height==sample.videoHeight()){
+                    resetPack();pack=candidate;packSha=sha;log("VIDEO_AUTO_LOCAL_CACHE_HIT");
+                }else candidate.close();
             }
         }
+        return mapped;
+    }
+    /** Prewarm only an existing verified cache. Never submit detection or render
+     * an assumed first frame while the player has not reported its position. */
+    void prewarm(Context c,VideoPlaybackBridge.Sample sample,int dw,int dh)throws Exception {
+        if(mode(c)!=1)return;
+        Rect mapped=ensureLocal(c,sample,dw,dh);
+        if(mapped!=null&&pack!=null&&sha.equals(packSha)){
+            prepare(pack.firstMask(),mapped);
+            log("VIDEO_AUTO_FIRST_MASK_PREPARED");
+        }
+    }
+    DepthEffects.PreparedVideo select(Context c,VideoPlaybackBridge.Sample sample,int dw,int dh)throws Exception {
+        if(!sample.hasPosition())return null;
+        Rect mapped=ensureLocal(c,sample,dw,dh);
+        if(mapped==null)return null;
+        long now=SystemClock.elapsedRealtime();
         if(!sha.equals(packSha)&&now>=pollAt) {
             pollAt=now+2000;
             Bundle args=new Bundle();args.putInt("width",sample.videoWidth());args.putInt("height",sample.videoHeight());
@@ -104,6 +127,11 @@ final class VideoAutoClient {
         if(pack==null||!sha.equals(packSha))return null;
         int next=pack.maskNearestAt(sample.positionMs());
         if(next<0)return null;
+        DepthEffects.PreparedVideo result=prepare(next,mapped);
+        if(SystemClock.elapsedRealtime()-sample.sampledAtMs()>500)return null;
+        return result;
+    }
+    private DepthEffects.PreparedVideo prepare(int next,Rect mapped)throws Exception {
         if(!mapped.equals(crop)){
             preparedCache.clear();cacheBytes=0;id=-1;prepared=null;crop=new Rect(mapped);
         }
@@ -126,7 +154,6 @@ final class VideoAutoClient {
             }
             id=next;
         }
-        if(SystemClock.elapsedRealtime()-sample.sampledAtMs()>500)return null;
         return prepared;
     }
 }
