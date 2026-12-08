@@ -1,0 +1,14 @@
+package dev.denver.dressroomadvanced;
+/** Bounded low-latency retry policy, independent of Android for unit tests. */
+final class VideoWakePolicy {
+    static final long WAKE_PROBE_MS=1500;
+    private static final long FAST_RETRY_MS=32;
+    static long retry(long now,long wakeAt,long steady) {
+        if(wakeAt>0&&now>=wakeAt&&now-wakeAt<WAKE_PROBE_MS)
+            return Math.min(steady,FAST_RETRY_MS);
+        return steady;
+    }
+    static boolean fresh(long sampledAt,long now,boolean isStatic) {
+        return sampledAt>0&&now>=sampledAt&&now-sampledAt<=(isStatic?500:250);
+    }
+}

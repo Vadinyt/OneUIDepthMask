@@ -53,6 +53,19 @@ final class VideoAutoClient {
             }catch(Exception e){log("VIDEO_AUTO_SOURCE_UNREADABLE");return null;}
         }
         if(sha==null)return null;
+        // Reopen the already copied SystemUI cache after process restart or a
+        // source switch, only after validating the installed video's SHA-256.
+        if(!sha.equals(packSha)&&pollAt==0) {
+            File cached=new File(new File(c.getFilesDir(),"oneui-video-auto"),"active.zip");
+            if(cached.isFile()&&cached.length()<=VideoDepthBroker.MAX_PACK) {
+                try {
+                    VideoMaskPack candidate=new VideoMaskPack(cached);
+                    if(sha.equals(candidate.sha256)&&candidate.width==sample.videoWidth()&&candidate.height==sample.videoHeight()){
+                        resetPack();pack=candidate;packSha=sha;log("VIDEO_AUTO_LOCAL_CACHE_HIT");
+                    } else candidate.close();
+                }catch(IOException invalid){log("VIDEO_AUTO_LOCAL_CACHE_INVALID");}
+            }
+        }
         if(!sha.equals(packSha)&&now>=pollAt) {
             pollAt=now+2000;
             Bundle args=new Bundle();args.putInt("width",sample.videoWidth());args.putInt("height",sample.videoHeight());
@@ -102,6 +115,9 @@ final class VideoAutoClient {
                 if(bytes<=12L*1024*1024){
                     while(!preparedCache.isEmpty()&&(preparedCache.size()>=4||cacheBytes+bytes>12L*1024*1024)){
                         var it=preparedCache.entrySet().iterator();var oldest=it.next();
+                        // Preserve the first sampled mask when possible: Samsung often
+                        // starts the video again near the beginning on wake.
+                        if(oldest.getKey()==pack.firstMask()&&it.hasNext())oldest=it.next();
                         if(oldest.getValue()!=null)cacheBytes-=oldest.getValue().mask().getAllocationByteCount();
                         it.remove();
                     }

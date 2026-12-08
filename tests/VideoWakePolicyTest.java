@@ -1,0 +1,19 @@
+package dev.denver.dressroomadvanced;
+public final class VideoWakePolicyTest {
+    static void yes(boolean condition){if(!condition)throw new AssertionError();}
+    public static void main(String[] args) {
+        yes(VideoWakePolicy.retry(1000,1000,500)==32);
+        yes(VideoWakePolicy.retry(2499,1000,250)==32);
+        yes(VideoWakePolicy.retry(2500,1000,250)==250);
+        yes(VideoWakePolicy.retry(2500,0,500)==500);
+        yes(VideoWakePolicy.retry(999,1000,250)==250);
+        yes(VideoWakePolicy.retry(1000,1000,16)==16);
+        yes(VideoWakePolicy.fresh(1000,1250,false));
+        yes(!VideoWakePolicy.fresh(1000,1251,false));
+        yes(VideoWakePolicy.fresh(1000,1500,true));
+        yes(!VideoWakePolicy.fresh(1000,1501,true));
+        yes(!VideoWakePolicy.fresh(1000,999,true));
+        yes(!VideoWakePolicy.fresh(0,100,true));
+        System.out.println("PASS: bounded wake retries, steady cadence and sample freshness");
+    }
+}

@@ -25,7 +25,9 @@ final class VideoDepthRuntime {
     private static Context context;
     private static boolean initialized, loading, enabled, inFlight;
     private static long generation;
-    private static long confirmedAt, retryUntil;
+    private static long confirmedAt, retryUntil, wakeAt, wakeProbeUntil;
+    private static long scheduledAt=Long.MAX_VALUE;
+    private static boolean wakeReported;
     private static long nextHashAttempt;
     private static String lastStatus = "", lastWorkerStatus = "";
     private static boolean applied;
@@ -40,7 +42,10 @@ final class VideoDepthRuntime {
     private static DepthEffects.PreparedVideo prepared;
     private static volatile boolean staticPack, autoPackLoaded;
     private static final VideoAutoClient AUTO = new VideoAutoClient();
-    private static final Runnable TICK = VideoDepthRuntime::tick;
+    private static final Runnable TICK = () -> {
+        scheduledAt=Long.MAX_VALUE;
+        tick();
+    };
     private static final class Config {
         final Rect crop, surface;
         final int displayWidth, displayHeight;
@@ -74,12 +79,28 @@ final class VideoDepthRuntime {
     // Called on the main looper from the actual Samsung video visibility hook.
     static void nativeVisibilityChanged(boolean visible) {
         if (!enabled) return;
-        if (visible) poke(100); else stop();
+        if (visible) {
+            if (lockInteractive()) beginWake();
+            poke(0);
+        } else stop();
+    }
+    private static void beginWake() {
+        long now=SystemClock.elapsedRealtime();
+        if(wakeAt==0){wakeAt=now;wakeReported=false;Log.i(TAG,"VIDEO_WAKE_BEGIN");}
+    }
+    private static void screenOn() {
+        beginWake();
+        wakeProbeUntil=SystemClock.elapsedRealtime()+VideoWakePolicy.WAKE_PROBE_MS;
+        poke(0);
     }
     private static void poke(long delay) {
         if (!enabled) return;
+        if(lockInteractive())beginWake();
         retryUntil = SystemClock.elapsedRealtime() + 10_000;
         schedule(delay);
+    }
+    private static long retryDelay(long steady) {
+        return VideoWakePolicy.retry(SystemClock.elapsedRealtime(),wakeAt,steady);
     }
     private static boolean lockInteractive() {
         if (!enabled || context == null) return false;
@@ -90,7 +111,9 @@ final class VideoDepthRuntime {
         } catch (RuntimeException error) { return false; }
     }
     private static void retryIfWaiting() {
-        if (lockInteractive() && SystemClock.elapsedRealtime() < retryUntil) schedule(250);
+        long now=SystemClock.elapsedRealtime();
+        if(now<retryUntil && (lockInteractive() || now<wakeProbeUntil))
+            schedule(retryDelay(250));
     }
     static int displayWidth() { return config == null ? 1080 : config.displayWidth; }
     static int displayHeight() { return config == null ? 2340 : config.displayHeight; }
@@ -137,7 +160,7 @@ final class VideoDepthRuntime {
                     filter.addAction(Intent.ACTION_SCREEN_OFF); filter.addAction(Intent.ACTION_USER_PRESENT);
                     context.registerReceiver(new BroadcastReceiver() {
                         @Override public void onReceive(Context c,Intent intent) {
-                            if(Intent.ACTION_SCREEN_ON.equals(intent.getAction())) poke(150); else stop();
+                            if(Intent.ACTION_SCREEN_ON.equals(intent.getAction())) screenOn(); else stop();
                         }
                     },filter,Context.RECEIVER_NOT_EXPORTED);
                     enabled=true;
@@ -192,31 +215,51 @@ final class VideoDepthRuntime {
     }
     private static void schedule(long ms) {
         if(!enabled || inFlight) return;
-        MAIN.removeCallbacks(TICK); MAIN.postDelayed(TICK,ms);
+        long due=SystemClock.uptimeMillis()+Math.max(0,ms);
+        // A later layout/visibility event must not postpone an already scheduled sample.
+        if(due>=scheduledAt)return;
+        MAIN.removeCallbacks(TICK);scheduledAt=due;MAIN.postAtTime(TICK,due);
     }
     private static void clear() { confirmedAt=0; applied=false; for(View v:new ArrayList<>(CLOCKS)) DepthEffects.clearVideo(v); }
-    private static void stop() { generation++; retryUntil=0; MAIN.removeCallbacks(TICK); clear(); }
+    private static void stop() {
+        generation++; retryUntil=0;wakeAt=0;wakeProbeUntil=0;wakeReported=false;
+        MAIN.removeCallbacks(TICK);scheduledAt=Long.MAX_VALUE;clear();
+    }
     private static void tick() {
-        if(!anyEligible()) {clear(); retryIfWaiting(); return;}
+        // Prepare the verified mask while the interactive lock screen is waking,
+        // even before its clock view becomes visible. Never render in AOD.
+        if(!lockInteractive()) {clear(); retryIfWaiting(); return;}
+        beginWake();
+        boolean visible=anyEligible();
+        if(!visible) {
+            clear();
+            if(SystemClock.elapsedRealtime()>=retryUntil)return;
+        }
         VideoPlaybackBridge bridge=VideoPlaybackBridge.activeBridge();
-        if(bridge==null) {status("VIDEO_WAIT_BRIDGE"); clear(); schedule(500); return;}
+        if(bridge==null) {status("VIDEO_WAIT_BRIDGE"); clear(); schedule(retryDelay(500)); return;}
         inFlight=true; long token=generation;
         bridge.request(MAIN, sample -> {
-            if(token!=generation || !anyEligible()) {done(token,null,500); return;}
-            if(sample==null) {status("VIDEO_WAIT_NATIVE_SAMPLE"); done(token,null,250); return;}
+            if(token!=generation || !lockInteractive()) {done(token,null,250); return;}
+            if(sample==null) {status("VIDEO_WAIT_NATIVE_SAMPLE"); done(token,null,retryDelay(250)); return;}
             if(!sample.sourcePath().equals(lastSamplePath)) clear();
             lastSamplePath=sample.sourcePath();
             IO.execute(() -> {
                 DepthEffects.PreparedVideo result=null;
                 try {result=select(sample);} catch(Exception | LinkageError e) { workerStatus("VIDEO_SELECT_ERROR " + e.getClass().getSimpleName()); }
                 DepthEffects.PreparedVideo frame=result;
-                MAIN.post(() -> done(token,frame,frame==null?(autoPackLoaded?100:500):(staticPack?250:80)));
+                MAIN.post(() -> {
+                    // A slow cache load must not display an outdated temporal mask.
+                    boolean fresh=VideoWakePolicy.fresh(sample.sampledAtMs(),SystemClock.elapsedRealtime(),staticPack);
+                    done(token,fresh?frame:null,frame==null||!fresh
+                            ?retryDelay(autoPackLoaded?100:500):(staticPack?250:80));
+                });
             });
         });
     }
     private static void done(long token,DepthEffects.PreparedVideo frame,long delay) {
         inFlight=false;
-        if(token!=generation || !anyEligible()) {clear(); if(anyEligible()) schedule(0); else retryIfWaiting(); return;}
+        if(token!=generation) {clear(); if(lockInteractive())schedule(0);else retryIfWaiting(); return;}
+        if(!anyEligible()) {clear(); retryIfWaiting(); return;}
         if(frame==null) clear();
         else {
             confirmedAt=SystemClock.elapsedRealtime();
@@ -226,6 +269,10 @@ final class VideoDepthRuntime {
                 }
                 if (!applied) status("VIDEO_DEPTH_APPLIED");
                 applied=true;
+                if(!wakeReported&&wakeAt>0) {
+                    wakeReported=true;
+                    Log.i(TAG,"VIDEO_WAKE_DEPTH_READY elapsedMs="+(SystemClock.elapsedRealtime()-wakeAt));
+                }
             } catch (RuntimeException | LinkageError error) {
                 status("VIDEO_RENDER_ERROR " + error.getClass().getSimpleName());
                 clear();

@@ -2,6 +2,17 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
+## 0.4.2 — development build
+
+- Remove fixed 100–150 ms wake delays and prevent later scheduling events from postponing an earlier sample.
+- Retry more quickly for the first 1.5 seconds of a wake, then return to the existing steady cadence.
+- Prepare the mask as soon as the interactive lock screen can supply a valid native playback sample, even before the clock becomes visible.
+- Reopen a matching local mask cache and preferentially retain its first mask in the bounded memory cache.
+- Validate sample freshness before applying, and log wake-to-mask-submission latency.
+- Preserve the native clock and wallpaper engine, automatic generation, source validation and the persistent signing key.
+
+Build 2003. On-device wake latency and visible glass clipping still need validation.
+
 ## [0.4.1] — 2026-11-30
 
 - Decode video samples directly at inference resolution with a full-size fallback.

@@ -40,7 +40,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Pillow install failed' }
           python tests/test_pack.py
           if ($LASTEXITCODE -ne 0) { throw 'Mask generation tests failed' }
-          javac --release 17 -d .testclasses VideoMaskTimeline.java VideoMaskPack.java VideoAutoGeometryMath.java VideoFramePolicy.java tests/VideoFramePolicyTest.java tests/TimelineTest.java tests/MaskPackTest.java tests/VideoAutoGeometryTest.java
+          javac --release 17 -d .testclasses VideoMaskTimeline.java VideoMaskPack.java VideoAutoGeometryMath.java VideoFramePolicy.java VideoWakePolicy.java tests/VideoWakePolicyTest.java tests/VideoFramePolicyTest.java tests/TimelineTest.java tests/MaskPackTest.java tests/VideoAutoGeometryTest.java
           if ($LASTEXITCODE -ne 0) { throw 'JVM compilation failed' }
           java -cp .testclasses dev.denver.dressroomadvanced.TimelineTest
           if ($LASTEXITCODE -ne 0) { throw 'Timeline test failed' }
@@ -48,6 +48,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Video crop test failed' }
           java -cp .testclasses dev.denver.dressroomadvanced.VideoFramePolicyTest
           if ($LASTEXITCODE -ne 0) { throw 'Frame policy test failed' }
+          java -cp .testclasses dev.denver.dressroomadvanced.VideoWakePolicyTest
+          if ($LASTEXITCODE -ne 0) { throw 'Wake policy test failed' }
       - name: Apply pinned source patch
         shell: pwsh
         run: |
@@ -75,23 +77,23 @@ jobs:
           Write-Host "::add-mask::$env:ONEUIDEPTH_KEY_PASSWORD"
           [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($signing.keystore))
           try {
-            & $signer sign --ks $key --ks-type PKCS12 --ks-key-alias oneuidepth --ks-pass env:ONEUIDEPTH_KEY_PASSWORD --key-pass env:ONEUIDEPTH_KEY_PASSWORD --out output/OneUIDepthMask-v0.4.1-auto.apk $apk.FullName
+            & $signer sign --ks $key --ks-type PKCS12 --ks-key-alias oneuidepth --ks-pass env:ONEUIDEPTH_KEY_PASSWORD --key-pass env:ONEUIDEPTH_KEY_PASSWORD --out output/OneUIDepthMask-v0.4.2-auto.apk $apk.FullName
             if ($LASTEXITCODE -ne 0) { throw 'Signing failed' }
           } finally {
             Remove-Item $key -Force
             Remove-Item Env:ONEUIDEPTH_KEY_PASSWORD
             Remove-Item Env:ONEUIDEPTH_SIGNING
           }
-          & $signer verify --verbose --print-certs output/OneUIDepthMask-v0.4.1-auto.apk
+          & $signer verify --verbose --print-certs output/OneUIDepthMask-v0.4.2-auto.apk
           if ($LASTEXITCODE -ne 0) { throw 'APK verification failed' }
-          Get-FileHash output/OneUIDepthMask-v0.4.1-auto.apk -Algorithm SHA256 | Format-List | Out-File output/SHA256.txt
+          Get-FileHash output/OneUIDepthMask-v0.4.2-auto.apk -Algorithm SHA256 | Format-List | Out-File output/SHA256.txt
           Copy-Item upstream/LICENSE output/UPSTREAM-LICENSE.txt
           Copy-Item BUILD.md output/BUILD.md
           Compress-Archive -Path upstream/app,upstream/scripts,upstream/build.gradle.kts,upstream/settings.gradle.kts,upstream/build-local.ps1,upstream/LICENSE -DestinationPath output/corresponding-source.zip
       - name: Upload diagnostic APK and corresponding source
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: OneUIDepthMask-v0.4.1-auto
+          name: OneUIDepthMask-v0.4.2-auto
           path: output/
           if-no-files-found: error
           retention-days: 7
