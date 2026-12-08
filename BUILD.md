@@ -1,4 +1,4 @@
-# OneUIDepthMask v0.4.5 — provisional startup occlusion
+# OneUIDepthMask v0.4.6 — warm wake cache
 
 Unofficial modification of BlueOutside / Dressroom Advanced: https://github.com/BlueOutside/Dressroom-Advanced/tree/7580179633fb6942f689547d3805fd9241424b08 . Retains the upstream source-available license and attribution. Do not sell or paywall this derivative.
 
@@ -23,3 +23,7 @@ Version code 2005. Adds an optional passive hook on the exact native PlayerSessi
 ## v0.4.5
 
 Version code 2006. A verified cached first-sample matte may be rendered provisionally during the interactive lock-screen wake, before native playback position is ready. This is intentionally an approximation, not proof of the displayed video frame. It is limited to the first 1500 ms of wake and fresh source metadata (500 ms), cleared on source/crop change, visibility loss, disable/notification, screen-off/unlock, or native positions beyond 500 ms, and replaced by normal synchronized masks. No mask generation or provider transfer is initiated by the provisional path. If native source metadata arrives late or is unavailable, the original clock can still appear first. No hiding of the clock or changes to playback. Logs distinguish VIDEO_WAKE_STARTUP_DEPTH from VIDEO_WAKE_DEPTH_READY; neither measures actual screen presentation. Existing public release remains unchanged pending on-device verification.
+
+## v0.4.6
+
+Version code 2007. Retains a bounded prepared first mask after an automatically verified synchronized sample, paired with a positive stable Android lock-wallpaper ID, source file metadata and native geometry. On subsequent wakes, rechecks lock wallpaper ID, file length/mtime and automatic mode off-main, independent of player readiness. A compatible visible clock can receive this approximation before native position is known. A pre-draw listener attaches the already validated warm matte to a new clock without blocking traversal. The first sampled mask is still approximate, and wallpaper-ID availability, first displayed frame, actual rendering and latency require device testing. Warm rendering expires within 1.5 s, and source/geometry changes, wallpaper broadcasts, broker notifications, unlock and screen-off clear or invalidate it. No persistent cross-process warm snapshot, no background polling while asleep, no hiding the clock. Cold first wake still uses the normal path. VIDEO_WAKE_FIRST_PREDRAW measures pre-draw, not display presentation. Public release unchanged.

@@ -2,6 +2,16 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
+## 0.4.6 — development build
+
+- Retain a bounded prepared startup matte associated with the verified video and Android lock-wallpaper ID.
+- Recheck wallpaper identity before native playback readiness on subsequent wakes.
+- Attach the warm matte to compatible clock views during pre-draw without cancelling native rendering.
+- Record first pre-draw and warm-application timing.
+- Keep the existing synchronized pipeline and expire the approximation after 1.5 seconds.
+
+Build 2007. Experimental; device validation required.
+
 ## 0.4.5 — development build
 
 - Apply a bounded, source-verified cached first-sample matte before playback position is ready, when early metadata is available.

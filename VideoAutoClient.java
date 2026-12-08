@@ -16,6 +16,8 @@ final class VideoAutoClient {
     private long size, changed;
     private Rect crop;
     private VideoMaskPack pack, primedPack;
+    private DepthEffects.PreparedVideo warmFirst;
+    private Rect warmCrop;
     private DepthEffects.PreparedVideo prepared;
     private int id=-1;
     private final java.util.LinkedHashMap<Integer,DepthEffects.PreparedVideo> preparedCache=new java.util.LinkedHashMap<>(8,0.75f,true);
@@ -35,7 +37,7 @@ final class VideoAutoClient {
     boolean isStatic(){return pack!=null&&pack.unique==1;}
     private void resetPack() {
         if(pack!=null)try{pack.close();}catch(IOException ignored){}
-        pack=null;packSha=null;prepared=null;id=-1;crop=null;preparedCache.clear();cacheBytes=0;
+        pack=null;packSha=null;prepared=null;id=-1;crop=null;warmFirst=null;warmCrop=null;preparedCache.clear();cacheBytes=0;
     }
     /** Open only the ZIP index ahead of playback; never trust it until source SHA-256 matches. */
     void primeLocal(Context c) {
@@ -83,7 +85,15 @@ final class VideoAutoClient {
         Rect mapped=ensureLocal(c,sample,dw,dh);
         if(mapped==null||pack==null||!sha.equals(packSha)
                 ||pack.width!=sample.videoWidth()||pack.height!=sample.videoHeight())return null;
-        DepthEffects.PreparedVideo first=prepare(pack.firstMask(),mapped);
+        if(warmFirst!=null&&mapped.equals(warmCrop))return warmFirst;
+        // Hold one additional prepared mask, bounded independently of the LRU.
+        // Do not change the active temporal mask or its id.
+        DepthEffects.PreparedVideo first=preparedCache.get(pack.firstMask());
+        if(!mapped.equals(crop))first=null;
+        if(first==null)first=DepthEffects.prepareVideo(pack.png(pack.firstMask()),mapped);
+        if(first!=null&&first.mask().getAllocationByteCount()<=4L*1024*1024){
+            warmFirst=first;warmCrop=new Rect(mapped);
+        }
         if(first!=null)log("VIDEO_AUTO_FIRST_MASK_PREPARED");
         return first;
     }
@@ -141,7 +151,8 @@ final class VideoAutoClient {
         if(next!=id){
             if(preparedCache.containsKey(next))prepared=preparedCache.get(next);
             else{
-                prepared=DepthEffects.prepareVideo(pack.png(next),mapped);
+                prepared=next==pack.firstMask()&&warmFirst!=null&&mapped.equals(warmCrop)
+                        ?warmFirst:DepthEffects.prepareVideo(pack.png(next),mapped);
                 long bytes=prepared==null?0:prepared.mask().getAllocationByteCount();
                 if(bytes<=12L*1024*1024){
                     while(!preparedCache.isEmpty()&&(preparedCache.size()>=4||cacheBytes+bytes>12L*1024*1024)){

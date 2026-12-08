@@ -5,6 +5,9 @@ final class VideoWakePolicy {
     private static final long FAST_RETRY_MS=32;
     static final long STARTUP_SAMPLE_MS=500;
     static final int STARTUP_MAX_POSITION_MS=500;
+    static boolean warmWindow(long wakeAt,long now,long expires){
+        return startupWindow(wakeAt,now)&&now<expires;
+    }
     static boolean startupWindow(long wakeAt,long now){
         return wakeAt>0&&now>=wakeAt&&now-wakeAt<WAKE_PROBE_MS;
     }
