@@ -99,7 +99,8 @@ final class VideoDepthRuntime {
             Log.i(TAG,"VIDEO_TRANSITION_HOLD_END reason=deadline");
         }
     };
-    private static final Runnable FRAME_EXPIRE=()->{
+    private static final Runnable FRAME_EXPIRE=VideoDepthRuntime::expireFrame;
+    private static void expireFrame(){
         if(applied&&!confirmedFresh()){
             if(continuityValid()){
                 long remaining=lastConfirmed.sampledAt()+VideoWakePolicy.CONTINUITY_MS-SystemClock.elapsedRealtime();
@@ -109,7 +110,7 @@ final class VideoDepthRuntime {
             confirmedAt=0;applied=false;
             if(!exitValid()&&!warmValid()&&!startupValid())clearUnlessExit();
         }
-    };
+    }
     private static boolean confirmedFresh(){
         long now=SystemClock.elapsedRealtime();
         return confirmedAt>0&&now>=confirmedAt&&now-confirmedAt<=(staticPack?650:250);
