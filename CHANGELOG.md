@@ -2,6 +2,16 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
+## 0.5.0 — development build
+
+- Retain one recently submitted, source-guarded automatic matte through short sample gaps.
+- Restore an eligible last matte at the verified native sleep start, bounded by its original sample age.
+- End outgoing hold at actual native sleep completion/display off, with a 650 ms maximum.
+- Reattach a recent verified matte to a newly created compatible clock during pre-draw.
+- Preserve the v0.4.7 Fast Path and source/mode invalidation.
+
+Build 2011. Temporal continuity is provisional, not a proof of exact displayed-frame synchronization.
+
 ## 0.4.9 — development build
 
 - Observe verified native Samsung KeyguardLifecycleHandler messages before handling.

@@ -38,6 +38,21 @@ final class VideoDepthRuntime {
     // Keep only an already submitted matte during an outgoing visibility
     // transition. No position extrapolation or decoder work while asleep.
     private static long exitUntil;
+    private static WarmGuard exitGuard;
+    // A single, bounded reference to the last actually submitted automatic
+    // temporal matte. It is not a new sample and cannot refresh its own age.
+    private record ConfirmedFrame(DepthEffects.PreparedVideo frame,long sampledAt,long epoch){}
+    private static ConfirmedFrame lastConfirmed;
+    private static boolean guardedSnapshot(long maxAge){
+        ConfirmedFrame frame=lastConfirmed;
+        return frame!=null&&frame.epoch()==wallpaperEpoch&&modeObserverReady
+                &&warmFrame!=null&&warmGuard!=null&&warmGuard.candidate==warmFrame
+                &&!warmGuard.invalid.get()&&VideoWakePolicy.permitFresh(armedAt,SystemClock.elapsedRealtime())
+                &&VideoWakePolicy.recent(frame.sampledAt(),SystemClock.elapsedRealtime(),maxAge);
+    }
+    private static boolean continuityValid(){
+        return applied&&confirmedAt>0&&guardedSnapshot(VideoWakePolicy.CONTINUITY_MS);
+    }
     // Explicit, early native sleep phase. Never treat a completed sleep as
     // an interactive lockscreen simply because PowerManager lags a callback.
     private static boolean nativeSleeping;
@@ -58,7 +73,7 @@ final class VideoDepthRuntime {
             }
         }else if(kind==2){ // screen turned off
             nativeSleeping=true;
-            stop(); // explicit screen-off terminates all rendering, including a hold
+            finishSleep("screen_off"); // explicit screen-off terminates all rendering
         }else if(kind==3){ // started waking / screen turning on
             if(nativeSleeping){
                 nativeSleeping=false;exitAttempted=false;
@@ -70,20 +85,29 @@ final class VideoDepthRuntime {
             if(lockInteractive())screenOn();
         }else if(kind==4){ // finished going to sleep
             nativeSleeping=true;
-            stop();
+            finishSleep("native_finished");
         }
+    }
+    private static void finishSleep(String reason){
+        if(exitUntil!=0)Log.i(TAG,"VIDEO_TRANSITION_HOLD_END reason="+reason);
+        stop();
     }
     private static final Runnable EXIT_EXPIRE=()->{
         if(exitUntil!=0&&SystemClock.elapsedRealtime()>=exitUntil){
-            exitUntil=0;
+            cancelExit();
             if(!applied&&!warmValid()&&!startupValid())clear();
-            Log.i(TAG,"VIDEO_TRANSITION_HOLD_END");
+            Log.i(TAG,"VIDEO_TRANSITION_HOLD_END reason=deadline");
         }
     };
     private static final Runnable FRAME_EXPIRE=()->{
         if(applied&&!confirmedFresh()){
+            if(continuityValid()){
+                long remaining=lastConfirmed.sampledAt()+VideoWakePolicy.CONTINUITY_MS-SystemClock.elapsedRealtime();
+                MAIN.postDelayed(FRAME_EXPIRE,Math.max(1,remaining+1));
+                return;
+            }
             confirmedAt=0;applied=false;
-            if(!exitValid()&&!warmValid()&&!startupValid())clear();
+            if(!exitValid()&&!warmValid()&&!startupValid())clearUnlessExit();
         }
     };
     private static boolean confirmedFresh(){
@@ -105,36 +129,52 @@ final class VideoDepthRuntime {
         }catch(RuntimeException error){return false;}
     }
     private static boolean exitValid(){
-        return VideoWakePolicy.exitValid(exitUntil,SystemClock.elapsedRealtime())&&keyguardLocked()&&mainDisplayOn();
+        return VideoWakePolicy.exitValid(exitUntil,SystemClock.elapsedRealtime())
+                &&(exitGuard==null||!exitGuard.invalid.get())&&keyguardLocked()&&mainDisplayOn();
     }
     private static void cancelExit(){
-        exitUntil=0;MAIN.removeCallbacks(EXIT_EXPIRE);
+        exitUntil=0;exitGuard=null;MAIN.removeCallbacks(EXIT_EXPIRE);
     }
     private static boolean beginExit(){
         if(exitValid())return true; // never extend a hold on repeated callbacks
         cancelExit();
         if(nativeSleeping&&exitAttempted)return false;
         if(nativeSleeping)exitAttempted=true;
-        boolean fresh=confirmedFresh()||warmValid()||startupValid();
+        boolean fresh=confirmedFresh()||continuityValid()||warmValid()||startupValid();
+        // Restore only a recently submitted, source-observed automatic
+        // frame, and only at the early native sleep boundary.
+        boolean retained=nativeSleeping&&guardedSnapshot(VideoWakePolicy.EXIT_SNAPSHOT_MS);
         boolean locked=keyguardLocked(),on=mainDisplayOn();
-        if(!fresh||!locked||!on){
-            if(nativeSleeping)Log.i(TAG,"VIDEO_TRANSITION_HOLD_SKIP fresh="+fresh+" locked="+locked+" displayOn="+on);
+        if((!fresh&&!retained)||!locked||!on){
+            if(nativeSleeping)Log.i(TAG,"VIDEO_TRANSITION_HOLD_SKIP fresh="+fresh+" retained="+retained+" locked="+locked+" displayOn="+on);
             return false;
         }
         if(warmFromPermit&&(warmGuard==null||warmGuard.invalid.get()))return false;
-        boolean present=false;
-        for(View v:CLOCKS)if(displayEligible(v)&&DepthEffects.hasVideo(v)){present=true;break;}
+        boolean present=false,restored=false;
+        try{
+            for(View v:new ArrayList<>(CLOCKS)){
+                if(!displayEligible(v)||!compatible(v))continue;
+                if((!fresh||!DepthEffects.hasVideo(v))&&retained){
+                    DepthEffects.applyVideo(v,lastConfirmed.frame());restored=true;
+                }
+                if(DepthEffects.hasVideo(v))present=true;
+            }
+        }catch(RuntimeException|LinkageError failure){clear();return false;}
         if(!present){
             if(nativeSleeping)Log.i(TAG,"VIDEO_TRANSITION_HOLD_SKIP noSubmittedClock");
             return false;
         }
+        if(retained||warmFromPermit||continuityValid())exitGuard=warmGuard;
+        long age=lastConfirmed==null?-1:SystemClock.elapsedRealtime()-lastConfirmed.sampledAt();
         exitUntil=SystemClock.elapsedRealtime()+VideoWakePolicy.EXIT_HOLD_MS;
         MAIN.postDelayed(EXIT_EXPIRE,VideoWakePolicy.EXIT_HOLD_MS+1);
-        Log.i(TAG,"VIDEO_TRANSITION_HOLD_BEGIN");
+        Log.i(TAG,"VIDEO_TRANSITION_HOLD_BEGIN restored="+restored+" sampleAgeMs="+age);
         return true;
     }
     private static void clearUnlessExit(){
-        if(!exitValid())clear();
+        if(exitValid())return;
+        if(!guardedSnapshot(VideoWakePolicy.EXIT_SNAPSHOT_MS))lastConfirmed=null;
+        clearEntries();
     }
     private static String lastSamplePath;
     private static Rect lastSampleSurface;
@@ -229,7 +269,7 @@ final class VideoDepthRuntime {
         }catch(RuntimeException|LinkageError unavailable){return -1;}
     }
     private static void forgetWarm(){
-        wallpaperEpoch++;warmFrame=null;warmPending=false;warmAttempted=false;warmArmPending=false;armedAt=0;
+        wallpaperEpoch++;lastConfirmed=null;warmFrame=null;warmPending=false;warmAttempted=false;warmArmPending=false;armedAt=0;
         if(warmGuard!=null){warmGuard.close();warmGuard=null;}
         dropWarm();
     }
@@ -397,7 +437,7 @@ final class VideoDepthRuntime {
     private static void beginWake() {
         long now=SystemClock.elapsedRealtime();
         if(wakeAt==0){
-            wakeAt=now;
+            wakeAt=now;lastConfirmed=null;
             wakeReported=nativeReported=prewarmAttempted=prepareReported=readyEventReported=staleReported=readyPulse=false;
             startupReported=false;firstDrawReported=false;warmAttempted=false;dropWarm();discardStartup();
             Log.i(TAG,"VIDEO_WAKE_BEGIN");
@@ -454,12 +494,17 @@ final class VideoDepthRuntime {
                 @Override public boolean onPreDraw(){
                 View v=clockRef.get();
                 if(v==null){if(observer.isAlive())observer.removeOnPreDrawListener(this);return true;}
-                if((!firstDrawReported||(warmValid()&&!applied))&&displayEligible(v)&&compatible(v)&&lockInteractive()){
+                if((!firstDrawReported||!DepthEffects.hasVideo(v)||(warmValid()&&!applied))
+                        &&displayEligible(v)&&compatible(v)&&lockInteractive()){
                     beginWake();tryWarm();
-                    if(warmValid()&&!applied){
-                        try{DepthEffects.applyVideo(v,warmFrame.frame());}
-                        catch(RuntimeException|LinkageError failure){dropWarm();clear();}
-                    }
+                    try{
+                        if(warmValid()&&!applied)DepthEffects.applyVideo(v,warmFrame.frame());
+                        else if(!DepthEffects.hasVideo(v)&&(confirmedFresh()||continuityValid())
+                                &&guardedSnapshot(VideoWakePolicy.CONTINUITY_MS)){
+                            DepthEffects.applyVideo(v,lastConfirmed.frame());
+                            Log.i(TAG,"VIDEO_TRANSITION_CLOCK_REATTACHED");
+                        }
+                    }catch(RuntimeException|LinkageError failure){dropWarm();clear();}
                     if(!firstDrawReported&&wakeAt>0){
                         firstDrawReported=true;
                         Log.i(TAG,"VIDEO_WAKE_FIRST_PREDRAW elapsedMs="+(SystemClock.elapsedRealtime()-wakeAt)
@@ -532,6 +577,7 @@ final class VideoDepthRuntime {
                             @Override public void onDisplayChanged(int id){
                                 if(id==Display.DEFAULT_DISPLAY&&!mainDisplayOn()){
                                     // Stable DOZE/OFF never receives a video matte.
+                                    if(exitUntil!=0)Log.i(TAG,"VIDEO_TRANSITION_HOLD_END reason=display_off");
                                     cancelExit();discardStartup();dropWarm();clear();
                                 }
                             }
@@ -558,7 +604,7 @@ final class VideoDepthRuntime {
     }
     /** Pure display check, safe to call from a draw hook. Keyguard verified by scheduler. */
     static boolean drawable(View v) {
-        return displayEligible(v) && (warmValid()||startupValid()||confirmedFresh()||exitValid());
+        return displayEligible(v) && (warmValid()||startupValid()||confirmedFresh()||continuityValid()||exitValid());
     }
     private static boolean displayEligible(View v) {
         Display d=v.getDisplay(); return enabled && v.isAttachedToWindow() && v.isShown()
@@ -630,6 +676,10 @@ final class VideoDepthRuntime {
         return rendered;
     }
     private static void clear() {
+        lastConfirmed=null;
+        clearEntries();
+    }
+    private static void clearEntries() {
         cancelExit();MAIN.removeCallbacks(FRAME_EXPIRE);
         confirmedAt=0; applied=false;
         for(View v:new ArrayList<>(CLOCKS)) DepthEffects.clearVideo(v);
@@ -677,7 +727,7 @@ final class VideoDepthRuntime {
         }
         VideoPlaybackBridge bridge=VideoPlaybackBridge.activeBridge();
         if(bridge==null) {status("VIDEO_WAIT_BRIDGE"); discardStartup();
-            if(!warmValid()&&!confirmedFresh())clearUnlessExit();
+            if(!warmValid()&&!confirmedFresh()&&!continuityValid())clearUnlessExit();
             schedule(retryDelay(500));return;}
         inFlight=true; long token=generation;
         bridge.request(MAIN, sample -> {
@@ -755,7 +805,7 @@ final class VideoDepthRuntime {
                     // remains valid, but the old position must not be drawn.
                     long delay=frame==null ? retryDelay(autoPackLoaded?100:500)
                             : !fresh ? 0 : (staticPack?250:80);
-                    done(token,fresh?frame:null,delay);
+                    done(token,fresh?frame:null,delay,sample.sampledAtMs(),autoPackLoaded);
                     if(token==generation&&fresh&&frame!=null&&applied&&autoPackLoaded)
                         primeWarm(sample);
                 });
@@ -763,12 +813,15 @@ final class VideoDepthRuntime {
         });
     }
     private static void done(long token,DepthEffects.PreparedVideo frame,long delay) {
+        done(token,frame,delay,0,false);
+    }
+    private static void done(long token,DepthEffects.PreparedVideo frame,long delay,long sampledAt,boolean automatic) {
         inFlight=false;
         boolean pulse=readyPulse;readyPulse=false;
         if(token!=generation) {
             // A stale callback may arrive after a new warm mask was attached.
             // Never clear a newer generation's valid frame here.
-            if(!warmValid()&&!startupValid()&&!confirmedFresh())clearUnlessExit();
+            if(!warmValid()&&!startupValid()&&!confirmedFresh()&&!continuityValid())clearUnlessExit();
             if(lockInteractive())schedule(0);else retryIfWaiting(); return;
         }
         if(!anyEligible()) {
@@ -778,7 +831,7 @@ final class VideoDepthRuntime {
             return;
         }
         if(frame==null) {
-            if(!drawWarm()&&!drawStartup()&&!confirmedFresh()){
+            if(!drawWarm()&&!drawStartup()&&!confirmedFresh()&&!continuityValid()){
                 discardStartup();clearUnlessExit();
             }
         } else {
@@ -790,6 +843,8 @@ final class VideoDepthRuntime {
                 for(View v:new ArrayList<>(CLOCKS)) {
                     if(displayEligible(v) && compatible(v)) DepthEffects.applyVideo(v,frame); else DepthEffects.clearVideo(v);
                 }
+                lastConfirmed=automatic&&sampledAt>0&&frame.mask().getAllocationByteCount()<=4L*1024*1024
+                        ?new ConfirmedFrame(frame,sampledAt,wallpaperEpoch):null;
                 if (!applied) status("VIDEO_DEPTH_APPLIED");
                 applied=true;
                 if(!wakeReported&&wakeAt>0) {

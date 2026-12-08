@@ -4,7 +4,14 @@ final class VideoWakePolicy {
     static final long WAKE_PROBE_MS=1500;
     private static final long FAST_RETRY_MS=32;
     static final long STARTUP_SAMPLE_MS=500;
-    static final long EXIT_HOLD_MS=350;
+    // Measured native sleep completion reached 478 ms in v0.4.9 logs.
+    // The deadline is a hard fallback, never extended by another hide event.
+    static final long EXIT_HOLD_MS=650;
+    static final long CONTINUITY_MS=600;
+    static final long EXIT_SNAPSHOT_MS=750;
+    static boolean recent(long sampledAt,long now,long limit){
+        return sampledAt>0&&now>=sampledAt&&now-sampledAt<=limit;
+    }
     // Mapping from KeyguardLifecycleHandler.getTraceName(Message), exact
     // S916BXXUAGZIF classes2.dex packed-switch 0..7.
     static int lifecycleKind(int what){
