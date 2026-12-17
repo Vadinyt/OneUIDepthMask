@@ -14,6 +14,10 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Process-local + persistent validated signature mapping cache.
@@ -25,11 +29,20 @@ import java.util.concurrent.ConcurrentHashMap;
  * Corrupt or stale entries are discarded automatically and trigger clean rediscovery.
  */
 final class DexMappingCache {
-    static final int SCHEMA_VERSION = 1;
-    private static final int MAX_ENTRIES = 512;
+    static final int SCHEMA_VERSION = 2;
+    private static final int MAX_ENTRIES = 1024;
     private static final String HEADER_PREFIX = "ONEUIDM_DEXMAP_V";
+    private static final long FLUSH_DELAY_MS = 1_500L;
 
     private static final ConcurrentHashMap<String, String> MEMORY = new ConcurrentHashMap<>();
+    private static final AtomicBoolean FLUSH_SCHEDULED = new AtomicBoolean(false);
+    private static final ScheduledExecutorService FLUSHER = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "OneUI-dexcache-io");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        return t;
+    });
+
     private static volatile File backingFile;
     private static volatile String activeNamespace = "";
     private static volatile boolean dirty;
@@ -57,6 +70,41 @@ final class DexMappingCache {
         }
     }
 
+    /**
+     * Resolves a writable cache file for the current process without blocking startup on IPC.
+     * Prefers app data cache dir if known; returns null cleanly on host JVM or restricted envs.
+     */
+    static File defaultCacheFile(String packageName, String processName) {
+        if (packageName == null || packageName.isEmpty()) return null;
+        String safeProc = sanitize(processName == null ? packageName : processName).replace(':', '_');
+        String name = "oneuidm_dexmap_v" + SCHEMA_VERSION + "_" + safeProc + ".cache";
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app != null) {
+                File cacheDir = (File) app.getClass().getMethod("getCacheDir").invoke(app);
+                if (cacheDir != null) return new File(cacheDir, name);
+            }
+        } catch (Throwable ignored) {}
+        File fallbackDir = new File("/data/user/0/" + packageName + "/cache");
+        if (fallbackDir.isDirectory() && fallbackDir.canWrite()) {
+            return new File(fallbackDir, name);
+        }
+        return null;
+    }
+
+    static void ensureConfigured(
+            String packageName,
+            String processName,
+            long versionCode,
+            String buildFingerprint,
+            String apkSourcePath) {
+        File cacheFile = defaultCacheFile(packageName, processName);
+        String dexId = apkSourcePath == null ? "none" : fileIdentity(new File(apkSourcePath));
+        String ns = buildNamespace(packageName, versionCode, buildFingerprint, dexId);
+        configure(cacheFile, ns);
+    }
+
     static synchronized void configure(File cacheFile, String namespace) {
         String safeNs = namespace == null ? "" : namespace;
         if (backingFile != null && backingFile.equals(cacheFile) && activeNamespace.equals(safeNs)) {
@@ -71,6 +119,14 @@ final class DexMappingCache {
         }
     }
 
+    static boolean isConfigured() {
+        return !activeNamespace.isEmpty();
+    }
+
+    static String activeNamespace() {
+        return activeNamespace;
+    }
+
     static String get(String queryKey) {
         if (queryKey == null || queryKey.isEmpty()) return null;
         return MEMORY.get(queryKey);
@@ -82,6 +138,21 @@ final class DexMappingCache {
         String prev = MEMORY.put(queryKey, value);
         if (!value.equals(prev)) {
             dirty = true;
+            flushAsync();
+        }
+    }
+
+    static void flushAsync() {
+        if (!dirty || backingFile == null || activeNamespace.isEmpty()) return;
+        if (FLUSH_SCHEDULED.compareAndSet(false, true)) {
+            try {
+                FLUSHER.schedule(() -> {
+                    FLUSH_SCHEDULED.set(false);
+                    flush();
+                }, FLUSH_DELAY_MS, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+                FLUSH_SCHEDULED.set(false);
+            }
         }
     }
 
@@ -98,7 +169,8 @@ final class DexMappingCache {
         Base64.Encoder enc = Base64.getEncoder();
         try (BufferedWriter out = new BufferedWriter(
                 new OutputStreamWriter(new FileOutputStream(tmp), StandardCharsets.UTF_8))) {
-            out.write(HEADER_PREFIX + SCHEMA_VERSION + "\t" + enc.encodeToString(activeNamespace.getBytes(StandardCharsets.UTF_8)));
+            out.write(HEADER_PREFIX + SCHEMA_VERSION + "\t"
+                    + enc.encodeToString(activeNamespace.getBytes(StandardCharsets.UTF_8)));
             out.newLine();
             for (Map.Entry<String, String> entry : MEMORY.entrySet()) {
                 out.write(enc.encodeToString(entry.getKey().getBytes(StandardCharsets.UTF_8)));
@@ -132,8 +204,11 @@ final class DexMappingCache {
                 file.delete();
                 return;
             }
-            String storedNs = new String(dec.decode(header.substring(expectedPrefix.length())), StandardCharsets.UTF_8);
+            String storedNs = new String(
+                    dec.decode(header.substring(expectedPrefix.length())),
+                    StandardCharsets.UTF_8);
             if (!expectedNamespace.equals(storedNs)) {
+                // Firmware, APK, or module schema changed: discard stale cache.
                 file.delete();
                 return;
             }
@@ -154,11 +229,20 @@ final class DexMappingCache {
         MEMORY.putAll(loaded);
     }
 
+    static String encodeToken(String s) {
+        return Base64.getEncoder().encodeToString((s == null ? "" : s).getBytes(StandardCharsets.UTF_8));
+    }
+
+    static String decodeToken(String b64) {
+        return new String(Base64.getDecoder().decode(b64), StandardCharsets.UTF_8);
+    }
+
     static synchronized void clearForTest() {
         MEMORY.clear();
         backingFile = null;
         activeNamespace = "";
         dirty = false;
+        FLUSH_SCHEDULED.set(false);
     }
 
     static Map<String, String> snapshot() {

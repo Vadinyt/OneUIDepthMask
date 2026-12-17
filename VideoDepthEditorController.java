@@ -42,6 +42,7 @@ final class VideoDepthEditorController {
     private static volatile String committedSourceSha = "";
     private static volatile String failedSourceSha = "";
     private static volatile String activeSourceFingerprint = "";
+    private static volatile String inFlightSourceFingerprint = "";
     private static volatile String failedSourceKey = "";
     private static volatile long lastRetryLogMs = 0L;
     private static final long RETRY_LOG_MIN_INTERVAL_MS = 5_000L;
@@ -82,6 +83,10 @@ final class VideoDepthEditorController {
         String safe = key == null ? "" : key;
         String fp = sourceFingerprint(safe);
         // Early session deduplication BEFORE opening any FD, hashing, metadata extraction, or IPC.
+        if (!safe.isEmpty() && fp.equals(inFlightSourceFingerprint)) {
+            StartupProfiler.recordSourceDeduplicated(safe, "in_flight");
+            return;
+        }
         if (!safe.isEmpty() && fp.equals(activeSourceFingerprint)) {
             if (!submittedSourceSha.isEmpty()) {
                 StartupProfiler.recordSourceDeduplicated(safe, "session_submitted");
@@ -102,9 +107,10 @@ final class VideoDepthEditorController {
         }
         final long gen = SOURCE_GEN.incrementAndGet();
         if (safe.isEmpty() || context == null) return;
+        inFlightSourceFingerprint = fp;
         final Context app = appContext(context);
         lastAppContext = new WeakReference<>(app);
-        submitEditorVideoAsync(app, safe, gen, false);
+        submitEditorVideoAsync(app, safe, fp, gen, false);
     }
 
     private static Context appContext(Context context) {
@@ -119,6 +125,10 @@ final class VideoDepthEditorController {
     }
 
     private static void submitEditorVideoAsync(Context app, String rawKey, long gen, boolean manualRetry) {
+        submitEditorVideoAsync(app, rawKey, sourceFingerprint(rawKey), gen, manualRetry);
+    }
+
+    private static void submitEditorVideoAsync(Context app, String rawKey, String fp, long gen, boolean manualRetry) {
         IO.execute(() -> {
             if (gen != SOURCE_GEN.get()) return;
             try {
@@ -220,6 +230,10 @@ final class VideoDepthEditorController {
                 activeSourceSha = "";
                 submittedSourceSha = "";
                 Log.i(TAG, "VIDEO_EDITOR_SUBMIT_SKIPPED " + error.getClass().getSimpleName());
+            } finally {
+                if (fp != null && fp.equals(inFlightSourceFingerprint)) {
+                    inFlightSourceFingerprint = "";
+                }
             }
         });
     }
@@ -375,6 +389,7 @@ final class VideoDepthEditorController {
         SOURCE_GEN.incrementAndGet();
         activeSourceKey = "";
         activeSourceFingerprint = "";
+        inFlightSourceFingerprint = "";
         failedSourceKey = "";
         activeSourceSha = "";
         submittedSourceSha = "";

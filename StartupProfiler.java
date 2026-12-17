@@ -26,6 +26,7 @@ final class StartupProfiler {
 
     private static volatile boolean enabled = true;
     private static volatile long initBeginNs = 0L;
+    private static volatile long initCompleteNs = 0L;
 
     private StartupProfiler() {}
 
@@ -95,7 +96,9 @@ final class StartupProfiler {
     static void editorInitComplete(String adapterLabel) {
         traceEnd();
         if (!enabled) return;
-        long totalNs = initBeginNs > 0L ? (elapsedNanos() - initBeginNs) : 0L;
+        long now = elapsedNanos();
+        initCompleteNs = now;
+        long totalNs = initBeginNs > 0L ? (now - initBeginNs) : 0L;
         Log.i(
                 TAG,
                 "EDITOR_INIT_COMPLETE adapter=" + adapterLabel
@@ -107,11 +110,16 @@ final class StartupProfiler {
 
     static void providerInit(String rendererClass, long elapsedNs, long cpuNs) {
         if (!enabled) return;
+        long now = elapsedNanos();
+        long sinceInitComplete = initCompleteNs > 0L ? (now - initCompleteNs) : -1L;
+        long sinceInitBegin = initBeginNs > 0L ? (now - initBeginNs) : -1L;
         Log.i(
                 TAG,
                 "EDITOR_PROVIDER_INIT renderer=" + rendererClass
                         + " elapsedMs=" + formatMs(elapsedNs)
                         + " cpuMs=" + formatCpuMs(cpuNs)
+                        + " gapSinceInitCompleteMs=" + (sinceInitComplete < 0L ? "n/a" : formatMs(sinceInitComplete))
+                        + " totalSinceInitBeginMs=" + (sinceInitBegin < 0L ? "n/a" : formatMs(sinceInitBegin))
                         + " cacheHits=" + CACHE_HITS.get()
                         + " cacheMisses=" + CACHE_MISSES.get()
                         + " thread=" + threadLabel());
@@ -185,6 +193,32 @@ final class StartupProfiler {
 
     static long dedupCount() {
         return DEDUP_COUNT.get();
+    }
+
+    /** A6 diagnostic isolation flags via optional system properties (all default false = normal mode). */
+    static boolean isHookGroupDisabled(String groupProp) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Object val = sp.getMethod("getBoolean", String.class, boolean.class)
+                    .invoke(null, "debug.oneuidm." + groupProp, false);
+            return Boolean.TRUE.equals(val);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static long initBeginNanos() {
+        return initBeginNs;
+    }
+
+    static long initCompleteNanos() {
+        return initCompleteNs;
+    }
+
+    static void resetForTest() {
+        initBeginNs = 0L;
+        initCompleteNs = 0L;
+        GROUP_DURATIONS_NS.clear();
     }
 
     static String formatMs(long ns) {

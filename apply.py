@@ -16,13 +16,26 @@ def replace_once(text,old,new):
 def patch_module(s):
     old='public void onPackageReady(PackageReadyParam param) {\n        if (!PlatformGate.supported()) return;'
     s=replace_once(s,old,old+'''
-        if ("com.android.systemui".equals(param.getPackageName())
-                && "com.android.systemui".equals(processName)) {
-            VideoPlaybackBridge.install(this, param.getClassLoader());
-        }
-        if ("com.samsung.android.app.dressroom".equals(param.getPackageName())
-                && "com.samsung.android.app.dressroom".equals(processName)) {
-            EditorVideoDepthBridge.install(this, param.getClassLoader());
+        if (StartupProfiler.isHookGroupDisabled("disable_all_hooks")) return;
+        try {
+            long vc = ((Number) Reflect.field(param.getApplicationInfo(), "longVersionCode")).longValue();
+            String srcDir = (String) Reflect.field(param.getApplicationInfo(), "sourceDir");
+            DexMappingCache.ensureConfigured(
+                    param.getPackageName(),
+                    processName,
+                    vc,
+                    android.os.Build.FINGERPRINT,
+                    srcDir);
+        } catch (Throwable ignored) {}
+        if (!StartupProfiler.isHookGroupDisabled("disable_video_depth")) {
+            if ("com.android.systemui".equals(param.getPackageName())
+                    && "com.android.systemui".equals(processName)) {
+                VideoPlaybackBridge.install(this, param.getClassLoader());
+            }
+            if ("com.samsung.android.app.dressroom".equals(param.getPackageName())
+                    && "com.samsung.android.app.dressroom".equals(processName)) {
+                EditorVideoDepthBridge.install(this, param.getClassLoader());
+            }
         }''')
     # Observe uncommitted video source key in Dressroom without affecting image depth behavior.
     s=replace_once(
@@ -96,13 +109,17 @@ def patch_module(s):
                 ShadowEffects.install(this);
             }
             if (!binding.legacy) {
-                try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_blur_effects")) {
-                    BlurEffects.install(this, base);
+                if (!StartupProfiler.isHookGroupDisabled("disable_blur_hooks")) {
+                    try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_blur_effects")) {
+                        BlurEffects.install(this, base);
+                    }
                 }
-                try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_widget_engine")) {
-                    widgetEngine.install(loader);
+                if (!StartupProfiler.isHookGroupDisabled("disable_widget_hooks")) {
+                    try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_widget_engine")) {
+                        widgetEngine.install(loader);
+                    }
                 }
-            } else if (!binding.clockStyle) {
+            } else if (!binding.clockStyle && !StartupProfiler.isHookGroupDisabled("disable_blur_hooks")) {
                 try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_depth_blur_hooks")) {
                     DepthBlurHooks.install(this, base);
                 }
@@ -147,13 +164,79 @@ def patch_module(s):
                         ? "Dressroom 2.9.60.50/51 (core controls)"
                         : "Dressroom signature shim";
                 log(Log.INFO, TAG, "Editor adapter installed: " + adapterLabel);
-                StartupProfiler.editorInitComplete(adapterLabel);'''
+                StartupProfiler.editorInitComplete(adapterLabel);
+                try {
+                    Class<?> editAct = Class.forName(
+                            "com.samsung.android.app.dressroom.presentation.preview.activity.EditMainActivity",
+                            false, loader);
+                    Method onCreate = editAct.getDeclaredMethod("onCreate", android.os.Bundle.class);
+                    record(hook(onCreate)
+                            .setId("dressroom-advanced.v055-editor-timing")
+                            .intercept(chain -> {
+                                long createStart = StartupProfiler.elapsedNanos();
+                                Object res = chain.proceed();
+                                long createElapsed = StartupProfiler.elapsedNanos() - createStart;
+                                StartupProfiler.activityCreateEnd("EditMainActivity", createElapsed);
+                                Object self = chain.getThisObject();
+                                if (self instanceof android.app.Activity activity) {
+                                    android.view.Window w = activity.getWindow();
+                                    if (w != null && w.getDecorView() != null) {
+                                        final android.view.View decor = w.getDecorView();
+                                        final android.view.ViewTreeObserver vto = decor.getViewTreeObserver();
+                                        if (vto != null && vto.isAlive()) {
+                                            final long launchStart = createStart;
+                                            vto.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+                                                @Override
+                                                public boolean onPreDraw() {
+                                                    android.view.ViewTreeObserver cur = decor.getViewTreeObserver();
+                                                    if (cur != null && cur.isAlive()) cur.removeOnPreDrawListener(this);
+                                                    StartupProfiler.firstDraw(
+                                                            "EditMainActivity",
+                                                            StartupProfiler.elapsedNanos() - launchStart);
+                                                    return true;
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                return res;
+                            }));
+                } catch (Throwable ignored) {}'''
     )
     return s
 
 def patch_runtime(s):
     old='    private void apply(View view) {\n        boolean providerReady = false;\n        try {'
-    return replace_once(s,old,old+'\n            VideoDepthRuntime.watch(view);')
+    s=replace_once(s,old,old+'\n            VideoDepthRuntime.watch(view);')
+    old_def=(
+        '                                android.util.Log.i(\n'
+        '                                        DressroomModule.TAG,\n'
+        '                                        "Deferred provider installation starting");\n'
+        '                                installProvider(\n'
+        '                                        Class.forName(\n'
+        '                                                "com.samsung.android.uniform.widget.clock.AbsClockView",\n'
+        '                                                false,\n'
+        '                                                loader));'
+    )
+    new_def=(
+        '                                android.util.Log.i(\n'
+        '                                        DressroomModule.TAG,\n'
+        '                                        "Deferred provider installation starting");\n'
+        '                                DexSignatures.cachedRun(() -> {\n'
+        '                                    try (StartupProfiler.Span _s = StartupProfiler.beginGroup("deferred_provider")) {\n'
+        '                                        installProvider(\n'
+        '                                                Class.forName(\n'
+        '                                                        "com.samsung.android.uniform.widget.clock.AbsClockView",\n'
+        '                                                        false,\n'
+        '                                                        loader));\n'
+        '                                    } catch (Exception | LinkageError inner) {\n'
+        '                                        throw new RuntimeException(inner);\n'
+        '                                    }\n'
+        '                                });'
+    )
+    if s.count(old_def) == 1:
+        s=replace_once(s,old_def,new_def)
+    return s
 
 def patch_depth(s):
     old='    private static final Map<View, Entry> entries =\n            Collections.synchronizedMap(new WeakHashMap<>());'
@@ -406,7 +489,119 @@ def patch_dex_signatures(s):
             throws IOException {
         List<Body> result = new ArrayList<>();
         Session active = session.get();''',
-        '''    private static List<Body> read(File source, Set<String> anchors, Target target)
+        '''    static String serializeBodies(List<Body> bodies) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(bodies.size());
+        for (Body b : bodies) {
+            sb.append('\u001e')
+              .append(DexMappingCache.encodeToken(b.owner)).append('\u001f')
+              .append(DexMappingCache.encodeToken(b.name)).append('\u001f')
+              .append(b.parameters.size());
+            for (String param : b.parameters) sb.append(',').append(DexMappingCache.encodeToken(param));
+            sb.append('\u001f').append(DexMappingCache.encodeToken(b.result))
+              .append('\u001f').append(b.access)
+              .append('\u001f').append(b.anchors.size());
+            for (Map.Entry<String, Integer> e : b.anchors.entrySet())
+                sb.append(',').append(DexMappingCache.encodeToken(e.getKey())).append(':').append(e.getValue());
+            sb.append('\u001f').append(b.reads.size());
+            for (Read r : b.reads)
+                sb.append(',').append(r.offset()).append(':')
+                  .append(DexMappingCache.encodeToken(r.field().owner)).append(':')
+                  .append(DexMappingCache.encodeToken(r.field().name)).append(':')
+                  .append(DexMappingCache.encodeToken(r.field().type));
+            sb.append('\u001f').append(b.writes.size());
+            for (Write w : b.writes)
+                sb.append(',').append(w.offset()).append(':')
+                  .append(DexMappingCache.encodeToken(w.field().owner)).append(':')
+                  .append(DexMappingCache.encodeToken(w.field().name)).append(':')
+                  .append(DexMappingCache.encodeToken(w.field().type));
+            sb.append('\u001f').append(b.calls.size());
+            for (Call c : b.calls) {
+                sb.append(',').append(c.offset()).append(':')
+                  .append(DexMappingCache.encodeToken(c.owner())).append(':')
+                  .append(DexMappingCache.encodeToken(c.name())).append(':')
+                  .append(DexMappingCache.encodeToken(c.result())).append(':')
+                  .append(c.isStatic() ? '1' : '0').append(':')
+                  .append(c.parameters().size());
+                for (String cp : c.parameters()) sb.append(';').append(DexMappingCache.encodeToken(cp));
+            }
+        }
+        return sb.toString();
+    }
+
+    static List<Body> deserializeBodies(String encoded) {
+        if (encoded == null || encoded.isEmpty()) return null;
+        try {
+            String[] recs = encoded.split("\u001e", -1);
+            int count = Integer.parseInt(recs[0]);
+            if (count < 0 || recs.length != count + 1) return null;
+            List<Body> out = new ArrayList<>(count);
+            for (int i = 1; i <= count; i++) {
+                String[] f = recs[i].split("\u001f", -1);
+                if (f.length != 9) return null;
+                String owner = DexMappingCache.decodeToken(f[0]);
+                String name = DexMappingCache.decodeToken(f[1]);
+                String[] pParts = f[2].split(",", -1);
+                int pCount = Integer.parseInt(pParts[0]);
+                List<String> params = new ArrayList<>(pCount);
+                for (int j = 0; j < pCount; j++) params.add(DexMappingCache.decodeToken(pParts[j + 1]));
+                String result = DexMappingCache.decodeToken(f[3]);
+                int access = Integer.parseInt(f[4]);
+                String[] aParts = f[5].split(",", -1);
+                int aCount = Integer.parseInt(aParts[0]);
+                Map<String, Integer> anchors = new LinkedHashMap<>();
+                for (int j = 0; j < aCount; j++) {
+                    String[] kv = aParts[j + 1].split(":", 2);
+                    anchors.put(DexMappingCache.decodeToken(kv[0]), Integer.parseInt(kv[1]));
+                }
+                String[] rParts = f[6].split(",", -1);
+                int rCount = Integer.parseInt(rParts[0]);
+                List<Read> reads = new ArrayList<>(rCount);
+                for (int j = 0; j < rCount; j++) {
+                    String[] x = rParts[j + 1].split(":", 4);
+                    reads.add(new Read(Integer.parseInt(x[0]), new Member(
+                            DexMappingCache.decodeToken(x[1]),
+                            DexMappingCache.decodeToken(x[2]),
+                            DexMappingCache.decodeToken(x[3]))));
+                }
+                String[] wParts = f[7].split(",", -1);
+                int wCount = Integer.parseInt(wParts[0]);
+                List<Write> writes = new ArrayList<>(wCount);
+                for (int j = 0; j < wCount; j++) {
+                    String[] x = wParts[j + 1].split(":", 4);
+                    writes.add(new Write(Integer.parseInt(x[0]), new Member(
+                            DexMappingCache.decodeToken(x[1]),
+                            DexMappingCache.decodeToken(x[2]),
+                            DexMappingCache.decodeToken(x[3]))));
+                }
+                String[] cParts = f[8].split(",", -1);
+                int cCount = Integer.parseInt(cParts[0]);
+                List<Call> calls = new ArrayList<>(cCount);
+                for (int j = 0; j < cCount; j++) {
+                    String[] x = cParts[j + 1].split(":", 6);
+                    String[] cpParts = x[5].split(";", -1);
+                    int cpCount = Integer.parseInt(cpParts[0]);
+                    List<String> cParams = new ArrayList<>(cpCount);
+                    for (int k = 0; k < cpCount; k++) cParams.add(DexMappingCache.decodeToken(cpParts[k + 1]));
+                    calls.add(new Call(
+                            Integer.parseInt(x[0]),
+                            DexMappingCache.decodeToken(x[1]),
+                            DexMappingCache.decodeToken(x[2]),
+                            List.copyOf(cParams),
+                            DexMappingCache.decodeToken(x[3]),
+                            "1".equals(x[4])));
+                }
+                out.add(new Body(owner, name, List.copyOf(params), result, access,
+                        java.util.Collections.unmodifiableMap(anchors),
+                        List.copyOf(reads), List.copyOf(writes), List.copyOf(calls)));
+            }
+            return List.copyOf(out);
+        } catch (RuntimeException corrupt) {
+            return null;
+        }
+    }
+
+    private static List<Body> read(File source, Set<String> anchors, Target target)
             throws IOException {
         String cacheKey = findCacheKey(source, anchors, target);
         List<Body> cachedResult = FIND_CACHE.get(cacheKey);
@@ -414,7 +609,16 @@ def patch_dex_signatures(s):
             StartupProfiler.recordCacheHit("mem", source.getName());
             return cachedResult;
         }
-        StartupProfiler.recordCacheMiss("mem", source.getName());
+        String diskVal = DexMappingCache.get(cacheKey);
+        if (diskVal != null) {
+            List<Body> restored = deserializeBodies(diskVal);
+            if (restored != null) {
+                if (FIND_CACHE.size() < FIND_CACHE_LIMIT) FIND_CACHE.put(cacheKey, restored);
+                StartupProfiler.recordCacheHit("disk", source.getName());
+                return restored;
+            }
+        }
+        StartupProfiler.recordCacheMiss("disk", source.getName());
         List<Body> result = new ArrayList<>();
         Session active = session.get();'''
     )
@@ -441,6 +645,7 @@ def patch_dex_signatures(s):
             }
             List<Body> immutable = List.copyOf(result);
             if (FIND_CACHE.size() < FIND_CACHE_LIMIT) FIND_CACHE.put(cacheKey, immutable);
+            if (DexMappingCache.isConfigured()) DexMappingCache.put(cacheKey, serializeBodies(immutable));
             return immutable;
         }
         visitDex(source, bytes -> {
@@ -449,6 +654,7 @@ def patch_dex_signatures(s):
         });
         List<Body> immutable = List.copyOf(result);
         if (FIND_CACHE.size() < FIND_CACHE_LIMIT) FIND_CACHE.put(cacheKey, immutable);
+            if (DexMappingCache.isConfigured()) DexMappingCache.put(cacheKey, serializeBodies(immutable));
         return immutable;'''
     )
     return s
