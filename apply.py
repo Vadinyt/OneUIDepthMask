@@ -88,16 +88,21 @@ def patch_depth(s):
         if (previous != null && previous.mask == prepared.mask()) return;
         boolean firstInstall = previous == null;
         boolean boundsChanged = previous == null || !previous.alphaBounds.equals(prepared.bounds());
+        boolean majorShift = previous != null && (
+                Math.abs(previous.alphaBounds.left - prepared.bounds().left) > 24
+                || Math.abs(previous.alphaBounds.top - prepared.bounds().top) > 24
+                || Math.abs(previous.alphaBounds.right - prepared.bounds().right) > 24
+                || Math.abs(previous.alphaBounds.bottom - prepared.bounds().bottom) > 24);
         videoEntries.put(view, new Entry(prepared));
         if (firstInstall) {
             DepthViewMotion.watch(view, true);
         }
         view.invalidate();
-        // Rebuild native Samsung Glass blur on initial install, or when subject bounds move
-        // at most every 200 ms (<= 5 Hz) to prevent stale Glass occlusion without 12.5 Hz stalls.
+        // Rebuild native Samsung Glass blur on initial install, on large (>24 px) subject shifts,
+        // or on routine bounds changes at most every 200 ms (<= 5 Hz).
         long now = android.os.SystemClock.elapsedRealtime();
         Long last = videoBlurTimestamps.get(view);
-        if (firstInstall || (boundsChanged && (last == null || now - last >= VIDEO_BLUR_MIN_INTERVAL_MS))) {
+        if (firstInstall || majorShift || (boundsChanged && (last == null || now - last >= VIDEO_BLUR_MIN_INTERVAL_MS))) {
             videoBlurTimestamps.put(view, now);
             refreshNativeBlur(view);
         }
