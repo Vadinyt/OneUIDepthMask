@@ -28,7 +28,7 @@ public final class VideoDepthBroker extends ContentProvider {
     private static final String SYSTEMUI = "com.android.systemui";
     private static final int MAX_CACHED_PACKS = 4;
     private static final long MAX_CACHE_BYTES = 96L * 1024 * 1024;
-    private static final int MAX_PREVIEW_MASKS = 64;
+    private static final int MAX_PREVIEW_MASKS = 121;
     private static final long MAX_PREVIEW_BYTES = 16L * 1024 * 1024;
 
     private final ExecutorService work = Executors.newSingleThreadExecutor(r -> {
@@ -144,6 +144,24 @@ public final class VideoDepthBroker extends ContentProvider {
         return b;
     }
 
+    private void writeAttemptReason(File attempt, String reason) {
+        try (FileOutputStream out = new FileOutputStream(attempt)) {
+            String safe = (reason == null || reason.isEmpty()) ? "failed" : reason;
+            out.write(safe.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (IOException ignored) {}
+    }
+
+    private String readAttemptReason(File attempt) {
+        if (!attempt.isFile()) return "";
+        try (FileInputStream in = new FileInputStream(attempt)) {
+            byte[] buf = in.readNBytes(128);
+            String r = new String(buf, java.nio.charset.StandardCharsets.UTF_8).trim();
+            return r.isEmpty() ? "failed" : r;
+        } catch (IOException ignored) {
+            return "failed";
+        }
+    }
+
     private void ensureDirectory() {
         if (!directory.isDirectory()) directory.mkdirs();
     }
@@ -218,6 +236,14 @@ public final class VideoDepthBroker extends ContentProvider {
             b.putInt("reused", matchingJob ? snap.reused() : 0);
             b.putBoolean("previewReady", hasPreview);
             b.putBoolean("committed", matchingJob && snap.committed());
+            String failReason = "";
+            if ("failed".equals(status) || "invalid_geometry".equals(status)) {
+                if (isValidSha(requestedSha)) {
+                    failReason = readAttemptReason(new File(directory, requestedSha + ".attempt"));
+                }
+                if (failReason.isEmpty() && matchingJob) failReason = snap.message();
+            }
+            b.putString("reason", failReason);
             b.putLong("jobId", snap.jobId());
             return b;
         }
@@ -364,10 +390,21 @@ public final class VideoDepthBroker extends ContentProvider {
             boolean activeMatch = stateMachine.matches(snap.jobId(), sha);
             boolean committedOk = activeMatch && stateMachine.markCommitted(snap.jobId());
             File target = new File(directory, sha + ".zip");
+            File attempt = new File(directory, sha + ".attempt");
+            boolean isFailed = !target.isFile() && !sha.equals(running)
+                    && (attempt.isFile() || (activeMatch && (snap.state() == VideoGenerationState.State.FAILED
+                    || snap.state() == VideoGenerationState.State.INVALID_GEOMETRY)));
             String resultStatus;
+            String failReason = "";
+            boolean okFlag = true;
             if (target.isFile()) {
                 resultStatus = "applied";
                 Log.i(TAG, "VIDEO_RUNTIME_ACTIVATED sha=" + sha.substring(0, 8));
+            } else if (isFailed) {
+                resultStatus = "failed";
+                okFlag = false;
+                failReason = readAttemptReason(attempt);
+                Log.w(TAG, "VIDEO_JOB_FAILED sha=" + sha.substring(0, 8) + " reason=" + failReason + " promoted_failed=true");
             } else if (sha.equals(running)) {
                 resultStatus = committedOk ? "generating" : "pending";
                 Log.i(TAG, "VIDEO_JOB_COMMITTED sha=" + sha.substring(0, 8) + " pending_finish=true");
@@ -378,8 +415,9 @@ public final class VideoDepthBroker extends ContentProvider {
             getContext().getContentResolver().notifyChange(URI, null);
             Bundle b = state(resultStatus);
             b.putString("sourceKey", sha);
-            b.putBoolean("committed", committedOk || target.isFile());
-            b.putBoolean("ok", true);
+            b.putString("reason", failReason);
+            b.putBoolean("committed", committedOk || target.isFile() || isFailed);
+            b.putBoolean("ok", okFlag);
             return b;
         }
 
@@ -467,42 +505,61 @@ public final class VideoDepthBroker extends ContentProvider {
             return state("busy");
         }
 
-        if (attempt.isFile() && !fromEditor) return state("failed_retry_in_editor");
+        boolean manualRetry = fromEditor && extras != null && extras.getBoolean("manualRetry", false);
+        if (attempt.isFile() && !manualRetry) {
+            String prevReason = readAttemptReason(attempt);
+            Log.i(TAG, "VIDEO_RETRY_SUPPRESSED sha=" + arg.substring(0, 8) + " reason=" + prevReason);
+            Bundle b = state(fromEditor ? "failed" : "failed_retry_in_editor");
+            b.putString("reason", prevReason);
+            b.putBoolean("retryable", false);
+            return b;
+        }
         if (!allowSubmit) return state("missing");
 
         ParcelFileDescriptor fd = extras.getParcelable("media", ParcelFileDescriptor.class);
         if (fd == null) return state("no_media");
+        ParcelFileDescriptor copy = null;
+        boolean fdClosed = false;
         try {
-            if (fromEditor) attempt.delete();
+            if (manualRetry) attempt.delete();
             if (!attempt.createNewFile()) {
                 fd.close();
+                fdClosed = true;
                 return state("failed_retry_in_editor");
             }
-            ParcelFileDescriptor copy;
+            writeAttemptReason(attempt, "in_progress");
             try {
                 copy = ParcelFileDescriptor.dup(fd.getFileDescriptor());
             } finally {
                 fd.close();
+                fdClosed = true;
             }
             VideoGenerationState.Snapshot snap = stateMachine.selectSource(arg);
             final long jobId = snap.jobId();
             if (!transitionChecked(jobId, VideoGenerationState.State.VALIDATING, "received")
                     || !transitionChecked(jobId, VideoGenerationState.State.CACHE_LOOKUP, "cache_miss")) {
-                copy.close();
-                attempt.delete();
+                if (copy != null) copy.close();
+                writeAttemptReason(attempt, "submit_failed");
                 return state("submit_failed");
             }
             if (!fromEditor) {
                 stateMachine.markCommitted(jobId);
             }
             final long token = activeJobToken.incrementAndGet();
+            final ParcelFileDescriptor workerFd = copy;
+            copy = null;
             running = arg;
-            activeFuture = work.submit(() -> generate(arg, w, h, copy, target, attempt, token, jobId));
+            activeFuture = work.submit(() -> generate(arg, w, h, workerFd, target, attempt, token, jobId));
             Bundle b = state("generating");
             b.putLong("jobId", jobId);
             return b;
         } catch (IOException | RuntimeException e) {
-            try { fd.close(); } catch (IOException ignored) {}
+            if (!fdClosed) {
+                try { fd.close(); } catch (IOException ignored) {}
+            }
+            if (copy != null) {
+                try { copy.close(); } catch (IOException ignored) {}
+            }
             return state("submit_failed");
         }
     }
@@ -515,23 +572,48 @@ public final class VideoDepthBroker extends ContentProvider {
         File previewTemp = new File(directory, sha + ".preview.tmp");
         try {
             if (isCancelled(token)) throw new InterruptedException("Superseded before start");
+            long statSize = fd.getStatSize();
+            boolean seekable = false;
+            long initialOffset = -1L;
+            try {
+                initialOffset = android.system.Os.lseek(fd.getFileDescriptor(), 0L, android.system.OsConstants.SEEK_CUR);
+                seekable = true;
+                if (initialOffset != 0L) {
+                    android.system.Os.lseek(fd.getFileDescriptor(), 0L, android.system.OsConstants.SEEK_SET);
+                }
+            } catch (android.system.ErrnoException | RuntimeException nonSeekable) {
+                seekable = false;
+            }
+            Log.i(TAG, "VIDEO_SOURCE_VALIDATING sha=" + sha.substring(0, 8) + " statSize=" + statSize);
+            Log.i(TAG, "VIDEO_SOURCE_FD_POSITION seekable=" + seekable + " initialOffset=" + initialOffset + " statSize=" + statSize);
             Log.i(TAG, "VIDEO_AUTO_GENERATING sha=" + sha.substring(0, 8));
 
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            VideoSourceCopy.Result copyResult;
             try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(fd);
                  OutputStream out = new FileOutputStream(media)) {
-                byte[] buf = new byte[65536];
-                int n;
-                long size = 0;
-                while ((n = in.read(buf)) != -1) {
-                    if (isCancelled(token)) throw new InterruptedException("Cancelled during copy");
-                    size += n;
-                    if (size > LIMIT) throw new IOException("video too large");
-                    md.update(buf, 0, n);
-                    out.write(buf, 0, n);
-                }
+                copyResult = VideoSourceCopy.copyAndHash(in, out, sha, LIMIT, () -> isCancelled(token));
             }
-            if (!sha.equals(VideoMaskPack.toHex(md.digest()))) throw new IOException("video changed");
+            Log.i(TAG, "VIDEO_SOURCE_COPY_COMPLETE bytes=" + copyResult.bytesCopied() + " outcome=" + copyResult.outcome());
+            switch (copyResult.outcome()) {
+                case CANCELLED -> throw new InterruptedException("Cancelled during copy");
+                case EMPTY_SOURCE -> {
+                    writeAttemptReason(attempt, "empty_source");
+                    Log.w(TAG, "VIDEO_SOURCE_HASH_MISMATCH expected=" + sha.substring(0, 8) + " actual=empty bytes=0");
+                    throw new IOException("empty_source");
+                }
+                case TOO_LARGE -> {
+                    writeAttemptReason(attempt, "too_large");
+                    throw new IOException("too_large");
+                }
+                case HASH_MISMATCH -> {
+                    writeAttemptReason(attempt, "integrity_mismatch");
+                    Log.w(TAG, "VIDEO_SOURCE_HASH_MISMATCH expected=" + sha.substring(0, 8)
+                            + " actual=" + copyResult.actualSha256().substring(0, 8)
+                            + " bytes=" + copyResult.bytesCopied());
+                    throw new IOException("integrity_mismatch");
+                }
+                case MATCH -> Log.i(TAG, "VIDEO_SOURCE_HASH_MATCH sha=" + sha.substring(0, 8) + " bytes=" + copyResult.bytesCopied());
+            }
             if (!transitionChecked(jobId, VideoGenerationState.State.GENERATING, "segmenting")) {
                 throw new InterruptedException("Invalid state transition to GENERATING");
             }
@@ -576,8 +658,18 @@ public final class VideoDepthBroker extends ContentProvider {
             attempt.delete();
         } catch (Exception | LinkageError e) {
             if (!isCancelled(token)) {
-                transitionChecked(jobId, VideoGenerationState.State.FAILED, e.getMessage());
-                Log.w(TAG, "VIDEO_AUTO_FAILED " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                String msg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                String code = msg.contains("No usable subject") ? "no_subject"
+                        : msg.contains("Unsupported duration") || msg.contains("Decoder geometry") ? "unsupported_geometry"
+                        : msg.contains("detector unavailable") || msg.contains("No detector") ? "detector_unavailable"
+                        : msg.contains("empty_source") ? "empty_source"
+                        : msg.contains("integrity_mismatch") ? "integrity_mismatch"
+                        : msg.contains("too_large") ? "too_large"
+                        : "generation_error";
+                writeAttemptReason(attempt, code);
+                transitionChecked(jobId, VideoGenerationState.State.FAILED, code);
+                Log.w(TAG, "VIDEO_JOB_FAILED sha=" + sha.substring(0, 8) + " reason=" + code + " detail=" + msg);
+                Log.w(TAG, "VIDEO_AUTO_FAILED " + e.getClass().getSimpleName() + ": " + msg);
             }
         } finally {
             media.delete();
@@ -669,6 +761,7 @@ public final class VideoDepthBroker extends ContentProvider {
                 throw new IOException("Unsupported timeline");
             int metadataW = Integer.parseInt(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
             int metadataH = Integer.parseInt(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
+            Log.i(TAG, "VIDEO_SOURCE_METADATA_READY sha=" + sha.substring(0, 8) + " " + metadataW + "x" + metadataH + " durMs=" + durationMs);
             if (metadataW != w || metadataH != h) {
                 transitionChecked(jobId, VideoGenerationState.State.INVALID_GEOMETRY, "decoder geometry differs");
                 throw new IOException("Decoder geometry differs");
