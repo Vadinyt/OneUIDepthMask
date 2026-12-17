@@ -122,14 +122,25 @@ final class VideoPlaybackBridge {
                 Method handle=method(lifecycle,"handleMessage",void.class,android.os.Message.class);
                 handles.add(module.hook(handle).setId("oneui-depth.keyguard.lifecycle")
                         .intercept(chain->{
-                            try{
-                                android.os.Message msg=(android.os.Message)chain.getArg(0);
-                                if(msg!=null&&VideoWakePolicy.lifecycleKind(msg.what)!=0)
-                                    VideoDepthRuntime.nativeLifecycle(msg.what);
-                            }catch(RuntimeException|LinkageError failure){
-                                Log.w(TAG,"VIDEO_TRANSITION_CALLBACK_ERROR",failure);
+                            android.os.Message msg=(android.os.Message)chain.getArg(0);
+                            int kind=msg==null?0:VideoWakePolicy.lifecycleKind(msg.what);
+                            // Never delay or risk native Keyguard transitions during soft restart/boot.
+                            // Only emit early sleep-start notification when the runtime is already active.
+                            if(kind==1&&VideoDepthRuntime.isReady()){
+                                try{VideoDepthRuntime.nativeLifecycle(msg.what);}
+                                catch(RuntimeException|LinkageError failure){
+                                    Log.w(TAG,"VIDEO_TRANSITION_CALLBACK_ERROR",failure);
+                                }
+                                return chain.proceed();
                             }
-                            return chain.proceed();
+                            Object result=chain.proceed();
+                            if(kind!=0&&VideoDepthRuntime.isReady()){
+                                try{VideoDepthRuntime.nativeLifecycle(msg.what);}
+                                catch(RuntimeException|LinkageError failure){
+                                    Log.w(TAG,"VIDEO_TRANSITION_CALLBACK_ERROR",failure);
+                                }
+                            }
+                            return result;
                         }));
                 Log.i(TAG,"VIDEO_TRANSITION_HOOK_BOUND");
             }catch(Exception|LinkageError unavailable){

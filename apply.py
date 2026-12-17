@@ -7,7 +7,7 @@ import argparse, subprocess
 
 EXPECTED='7580179633fb6942f689547d3805fd9241424b08'
 BASE='app/src/main/java/dev/denver/dressroomadvanced'
-NEW=('VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java')
+NEW=('VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java')
 
 def replace_once(text,old,new):
     if text.count(old)!=1: raise ValueError(f'Unexpected upstream anchor: {old[:100]!r} ({text.count(old)})')
@@ -15,10 +15,29 @@ def replace_once(text,old,new):
 
 def patch_module(s):
     old='public void onPackageReady(PackageReadyParam param) {\n        if (!PlatformGate.supported()) return;'
-    return replace_once(s,old,old+'''
-        if ("com.android.systemui".equals(param.getPackageName())) {
+    s=replace_once(s,old,old+'''
+        if ("com.android.systemui".equals(param.getPackageName())
+                && "com.android.systemui".equals(processName)) {
             VideoPlaybackBridge.install(this, param.getClassLoader());
         }''')
+    # Observe uncommitted video source key in Dressroom without affecting image depth behavior.
+    s=replace_once(
+        s,
+        '            state.known = true;\n            state.image = current.image();',
+        '            state.known = true;\n            state.image = current.image();\n            if (!current.image() && current.key() != null && !current.key().isEmpty()) {\n                VideoDepthEditorController.observeSourceKey(editorContext, current.key());\n            }'
+    )
+    # Atomically promote pending video depth mask when user confirms wallpaper save once.
+    s=replace_once(
+        s,
+        '            if (snapshot != null && editorContext != null) {\n                try {\n                    stampSavedSource(snapshot);',
+        '            if (editorContext != null && !VideoDepthEditorController.activeSourceSha().isEmpty()) {\n                VideoDepthEditorController.promoteAsync(editorContext, VideoDepthEditorController.activeSourceSha());\n            }\n            if (snapshot != null && editorContext != null) {\n                try {\n                    stampSavedSource(snapshot);'
+    )
+    s=replace_once(
+        s,
+        '                                        DepthEffects.resetEditor();\n                                        if (depthAuto != null) depthAuto.reset();',
+        '                                        DepthEffects.resetEditor();\n                                        if (depthAuto != null) depthAuto.reset();\n                                        VideoDepthEditorController.shutdown();'
+    )
+    return s
 
 def patch_runtime(s):
     old='    private void apply(View view) {\n        boolean providerReady = false;\n        try {'
@@ -57,15 +76,31 @@ def patch_depth(s):
         }
     }
 
+    private static final ThreadLocal<Matrix> VIDEO_EXACT_MATRIX = ThreadLocal.withInitial(Matrix::new);
+    private static final ThreadLocal<RectF> VIDEO_SRC_RECT = ThreadLocal.withInitial(RectF::new);
+    private static final ThreadLocal<RectF> VIDEO_DST_RECT = ThreadLocal.withInitial(RectF::new);
+    private static final Map<View, Long> videoBlurTimestamps =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final long VIDEO_BLUR_MIN_INTERVAL_MS = 200L;
+
     static void applyVideo(View view, PreparedVideo prepared) {
         Entry previous = videoEntries.get(view);
         if (previous != null && previous.mask == prepared.mask()) return;
+        boolean firstInstall = previous == null;
+        boolean boundsChanged = previous == null || !previous.alphaBounds.equals(prepared.bounds());
         videoEntries.put(view, new Entry(prepared));
-        // Reuse upstream geometry tracking. Parent RenderNode animation can
-        // move digits without rerecording the children's display lists.
-        DepthViewMotion.watch(view, true);
-        invalidateTree(view);
-        refreshNativeBlur(view);
+        if (firstInstall) {
+            DepthViewMotion.watch(view, true);
+        }
+        view.invalidate();
+        // Rebuild native Samsung Glass blur on initial install, or when subject bounds move
+        // at most every 200 ms (<= 5 Hz) to prevent stale Glass occlusion without 12.5 Hz stalls.
+        long now = android.os.SystemClock.elapsedRealtime();
+        Long last = videoBlurTimestamps.get(view);
+        if (firstInstall || (boundsChanged && (last == null || now - last >= VIDEO_BLUR_MIN_INTERVAL_MS))) {
+            videoBlurTimestamps.put(view, now);
+            refreshNativeBlur(view);
+        }
     }
 
     static boolean hasVideo(View view) { return videoEntries.containsKey(view); }
@@ -103,10 +138,12 @@ def patch_depth(s):
             screenWidth = VideoDepthRuntime.displayWidth();
             screenHeight = VideoDepthRuntime.displayHeight();
             if (screenWidth <= 0 || screenHeight <= 0) return null;
-            Matrix exact = new Matrix();
-            exact.setRectToRect(new RectF(0, 0, entry.mask.getWidth(), entry.mask.getHeight()),
-                    new RectF(-hostX, -hostY, screenWidth - hostX, screenHeight - hostY),
-                    Matrix.ScaleToFit.FILL);
+            Matrix exact = VIDEO_EXACT_MATRIX.get();
+            RectF srcRect = VIDEO_SRC_RECT.get();
+            RectF dstRect = VIDEO_DST_RECT.get();
+            srcRect.set(0, 0, entry.mask.getWidth(), entry.mask.getHeight());
+            dstRect.set(-hostX, -hostY, screenWidth - hostX, screenHeight - hostY);
+            exact.setRectToRect(srcRect, dstRect, Matrix.ScaleToFit.FILL);
             return exact;
         }
         float width = screenWidth * entry.previewScale;''')
@@ -132,25 +169,36 @@ def patch_panel(s):
     new='''                boolean imageAvailable = module.depthImageAvailable();
                 if (!imageAvailable && VideoAutoGeometry.supportedDevice()) {
                     try {
-                        int videoMode = VideoDepthBroker.readMode(context);
-                        toggle("Clock behind subject (video)", videoMode == 1, true, enabled -> {
-                            VideoDepthBroker.setMode(context, enabled ? 1 : 2);
-                            setStatus(enabled ? "Video depth enabled. Apply wallpaper and lock the phone to detect." : "Video depth disabled.");
+                        int cachedMode = VideoDepthEditorController.cachedMode();
+                        toggle("Clock behind subject (video)", cachedMode == 1, true, enabled -> {
+                            VideoDepthEditorController.setModeAsync(context, enabled ? 1 : 2,
+                                ok -> setStatus(enabled
+                                    ? "Video depth enabled. Preview updates automatically when ready."
+                                    : "Video depth disabled."),
+                                err -> error(new RuntimeException(err)));
+                            if (!enabled) {
+                                VideoDepthEditorController.cancelAsync(context, VideoDepthEditorController.activeSourceSha());
+                            }
                         });
-                        label("Samsung native video wallpapers only. Detection runs locally after applying the wallpaper. Preview does not show the generated video matte.", 12, false);
-                        VideoDepthProgressRow.attach(label("Last applied video: checking…", 12, false));
-                        if (videoMode == 0) {
+                        if (cachedMode < 0) {
+                            VideoDepthEditorController.readModeAsync(context, resolved -> {
+                                if (resolved >= 0 && resolved != cachedMode) refresh();
+                            });
+                        }
+                        label("Samsung native video wallpapers only. Detection runs locally off the UI thread with progressive preview.", 12, false);
+                        VideoDepthProgressRow.attach(label("Checking video depth status…", 12, false));
+                        if (cachedMode == 0) {
                             label("Existing manual masks still work. Enable automatic video depth for other videos.", 12, false);
                             action("Disable manual video depth", "").setOnClickListener(v -> {
-                                try { VideoDepthBroker.setMode(context, 2); refresh(); }
-                                catch (Exception e) { error(e); }
+                                VideoDepthEditorController.setModeAsync(context, 2,
+                                    ok -> refresh(),
+                                    err -> error(new RuntimeException(err)));
                             });
                         }
                         action("Retry video subject detection", "").setOnClickListener(v -> {
-                            try {
-                                context.getContentResolver().call(VideoDepthBroker.URI, "retry", null, null);
-                                setStatus("Retry requested. Lock the phone with the applied video.");
-                            } catch (Exception e) { error(e); }
+                            VideoDepthEditorController.retryAsync(context, VideoDepthEditorController.activeSourceSha(),
+                                () -> setStatus("Retry requested. Processing in background…"),
+                                err -> error(new RuntimeException(err)));
                         });
                     } catch (Exception | LinkageError unavailable) {
                         label("Video depth worker unavailable: " + unavailable.getClass().getSimpleName(), 12, false);
