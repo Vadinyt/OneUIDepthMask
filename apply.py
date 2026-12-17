@@ -7,7 +7,7 @@ import argparse, subprocess
 
 EXPECTED='7580179633fb6942f689547d3805fd9241424b08'
 BASE='app/src/main/java/dev/denver/dressroomadvanced'
-NEW=('VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java','VideoSourceCopy.java')
+NEW=('VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java','VideoSourceCopy.java','StartupProfiler.java','DexMappingCache.java')
 
 def replace_once(text,old,new):
     if text.count(old)!=1: raise ValueError(f'Unexpected upstream anchor: {old[:100]!r} ({text.count(old)})')
@@ -40,6 +40,114 @@ def patch_module(s):
         s,
         '                                        DepthEffects.resetEditor();\n                                        if (depthAuto != null) depthAuto.reset();',
         '                                        DepthEffects.resetEditor();\n                                        if (depthAuto != null) depthAuto.reset();\n                                        VideoDepthEditorController.shutdown();'
+    )
+    # v0.5.4 (A1/A3): Wrap prepareRenderer() in DexSignatures.cachedRun() so provider/blur/widget
+    # hook installation never re-opens and re-parses APK DEX files repeatedly on EditMainActivity.onCreate().
+    s=replace_once(
+        s,
+        '''    void prepareRenderer(Object renderer) {
+        if (renderer == null) return;
+        ClassLoader loader = renderer.getClass().getClassLoader();
+        synchronized (rendererHooks) {
+            if (rendererHooks.contains(loader) || !rendererInstalling.add(loader)) return;
+        }
+        HookTransaction previousInstallation = editorInstallation.get();
+        try (HookTransaction transaction = new HookTransaction()) {
+            editorInstallation.set(transaction);
+            Class<?> base =
+                    Class.forName(
+                            "com.samsung.android.uniform.widget.clock.AbsClockView", false, loader);
+            ClockBinding binding = ClockBinding.of(base);
+            VariableFonts.install(this, base, this::fontSettings);
+            DepthEffects.install(this);
+            ShadowEffects.install(this);
+            if (!binding.legacy) {
+                BlurEffects.install(this, base);
+                widgetEngine.install(loader);
+            } else if (!binding.clockStyle) {
+                DepthBlurHooks.install(this, base);
+            }''',
+        '''    void prepareRenderer(Object renderer) {
+        if (renderer == null) return;
+        ClassLoader loader = renderer.getClass().getClassLoader();
+        synchronized (rendererHooks) {
+            if (rendererHooks.contains(loader) || !rendererInstalling.add(loader)) return;
+        }
+        final long providerStartWall = StartupProfiler.elapsedNanos();
+        final long providerStartCpu = StartupProfiler.threadCpuNanos();
+        DexSignatures.cachedRun(() -> {
+        HookTransaction previousInstallation = editorInstallation.get();
+        try (HookTransaction transaction = new HookTransaction()) {
+            editorInstallation.set(transaction);
+            Class<?> base =
+                    Class.forName(
+                            "com.samsung.android.uniform.widget.clock.AbsClockView", false, loader);
+            ClockBinding binding;
+            try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_clock_binding")) {
+                binding = ClockBinding.of(base);
+            }
+            try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_variable_fonts")) {
+                VariableFonts.install(this, base, this::fontSettings);
+            }
+            try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_depth_effects")) {
+                DepthEffects.install(this);
+            }
+            try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_shadow_effects")) {
+                ShadowEffects.install(this);
+            }
+            if (!binding.legacy) {
+                try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_blur_effects")) {
+                    BlurEffects.install(this, base);
+                }
+                try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_widget_engine")) {
+                    widgetEngine.install(loader);
+                }
+            } else if (!binding.clockStyle) {
+                try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_depth_blur_hooks")) {
+                    DepthBlurHooks.install(this, base);
+                }
+            }'''
+    )
+    s=replace_once(
+        s,
+        '''            if (previousInstallation == null) editorInstallation.remove();
+            else editorInstallation.set(previousInstallation);
+        }
+    }''',
+        '''            if (previousInstallation == null) editorInstallation.remove();
+            else editorInstallation.set(previousInstallation);
+            StartupProfiler.providerInit(
+                    renderer.getClass().getName(),
+                    StartupProfiler.elapsedNanos() - providerStartWall,
+                    providerStartCpu < 0L ? -1L : (StartupProfiler.threadCpuNanos() - providerStartCpu));
+        }
+        });
+    }'''
+    )
+    s=replace_once(
+        s,
+        '''            DexSignatures.cachedRun(() -> {
+            try (HookTransaction transaction = new HookTransaction()) {
+                editorInstallation.set(transaction);''',
+        '''            StartupProfiler.editorInitBegin(processName);
+            DexSignatures.cachedRun(() -> {
+            try (HookTransaction transaction = new HookTransaction()) {
+                editorInstallation.set(transaction);'''
+    )
+    s=replace_once(
+        s,
+        '''                log(
+                        Log.INFO,
+                        TAG,
+                        "Editor adapter installed: "
+                                + (editorBinding.legacy
+                                        ? "Dressroom 2.9.60.50/51 (core controls)"
+                                        : "Dressroom signature shim"));''',
+        '''                String adapterLabel = editorBinding.legacy
+                        ? "Dressroom 2.9.60.50/51 (core controls)"
+                        : "Dressroom signature shim";
+                log(Log.INFO, TAG, "Editor adapter installed: " + adapterLabel);
+                StartupProfiler.editorInitComplete(adapterLabel);'''
     )
     return s
 
@@ -263,11 +371,93 @@ def patch_panel(s):
             }
             section("Typography");''')
 
+
+def patch_dex_signatures(s):
+    # v0.5.4 (A2): Process-local immutable result cache keyed by (file identity, anchors, target)
+    # so repeated lookups across threads and hook phases never re-parse APK DEX bytes.
+    s=replace_once(
+        s,
+        '''    private static final ThreadLocal<Session> session = new ThreadLocal<>();''',
+        '''    private static final ThreadLocal<Session> session = new ThreadLocal<>();
+    private static final java.util.concurrent.ConcurrentHashMap<String, List<Body>> FIND_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int FIND_CACHE_LIMIT = 512;
+
+    private static String findCacheKey(File source, Set<String> anchors, Target target) {
+        StringBuilder sb = new StringBuilder(128);
+        sb.append(DexMappingCache.fileIdentity(source)).append('|');
+        if (target != null) {
+            sb.append(target.owner).append('#').append(target.name)
+              .append(target.parameters).append("->").append(target.result)
+              .append(target.callers ? "@c" : "@d");
+        }
+        sb.append('|');
+        if (anchors != null && !anchors.isEmpty()) {
+            List<String> sorted = new ArrayList<>(anchors);
+            java.util.Collections.sort(sorted);
+            for (String a : sorted) sb.append(a).append(';');
+        }
+        return sb.toString();
+    }'''
+    )
+    s=replace_once(
+        s,
+        '''    private static List<Body> read(File source, Set<String> anchors, Target target)
+            throws IOException {
+        List<Body> result = new ArrayList<>();
+        Session active = session.get();''',
+        '''    private static List<Body> read(File source, Set<String> anchors, Target target)
+            throws IOException {
+        String cacheKey = findCacheKey(source, anchors, target);
+        List<Body> cachedResult = FIND_CACHE.get(cacheKey);
+        if (cachedResult != null) {
+            StartupProfiler.recordCacheHit("mem", source.getName());
+            return cachedResult;
+        }
+        StartupProfiler.recordCacheMiss("mem", source.getName());
+        List<Body> result = new ArrayList<>();
+        Session active = session.get();'''
+    )
+    s=replace_once(
+        s,
+        '''                } catch (IndexOutOfBoundsException
+                        | IllegalArgumentException
+                        | ArithmeticException error) {
+                    throw new IOException("Invalid DEX while resolving editor signatures", error);
+                }
+            }
+            return result;
+        }
+        visitDex(source, bytes -> {
+            result.addAll(inspect(bytes, anchors, target));
+            return false;
+        });
+        return result;''',
+        '''                } catch (IndexOutOfBoundsException
+                        | IllegalArgumentException
+                        | ArithmeticException error) {
+                    throw new IOException("Invalid DEX while resolving editor signatures", error);
+                }
+            }
+            List<Body> immutable = List.copyOf(result);
+            if (FIND_CACHE.size() < FIND_CACHE_LIMIT) FIND_CACHE.put(cacheKey, immutable);
+            return immutable;
+        }
+        visitDex(source, bytes -> {
+            result.addAll(inspect(bytes, anchors, target));
+            return false;
+        });
+        List<Body> immutable = List.copyOf(result);
+        if (FIND_CACHE.size() < FIND_CACHE_LIMIT) FIND_CACHE.put(cacheKey, immutable);
+        return immutable;'''
+    )
+    return s
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('checkout');p.add_argument('--write',action='store_true');a=p.parse_args();root=Path(a.checkout).resolve()
     def git(*args):return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
     if git('rev-parse','HEAD')!=EXPECTED:raise SystemExit('Wrong upstream revision; no files modified.')
-    base=root/BASE; edits={base/'DressroomModule.java':patch_module,base/'clock/RuntimeClockHooks.java':patch_runtime,base/'depth/DepthEffects.java':patch_depth,base/'clock/NativeClockPanel.java':patch_panel}; new={base/'depth'/f:Path(__file__).with_name(f) for f in NEW}
+    base=root/BASE; edits={base/'DressroomModule.java':patch_module,base/'clock/RuntimeClockHooks.java':patch_runtime,base/'depth/DepthEffects.java':patch_depth,base/'clock/NativeClockPanel.java':patch_panel,base/'compat/shared/DexSignatures.java':patch_dex_signatures}; new={base/'depth'/f:Path(__file__).with_name(f) for f in NEW}
     if any(f.exists() for f in new) or git('status','--porcelain','--',*[str(x.relative_to(root)) for x in [*edits,*new]]):raise SystemExit('Dirty target or patch already applied; no files modified.')
     old={f:f.read_text(encoding='utf-8') for f in edits}; updated={f:edits[f](s) for f,s in old.items()}; additions={f:src.read_text(encoding='utf-8') for f,src in new.items()}
     for f in [*updated,*additions]: print(f.relative_to(root))
