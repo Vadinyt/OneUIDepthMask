@@ -17,31 +17,38 @@ public final class VideoGenerationStateTest {
         check(sm.transition(j1, VideoGenerationState.State.VALIDATING, "checking"), "VALIDATING failed");
         check(sm.transition(j1, VideoGenerationState.State.CACHE_LOOKUP, "lookup"), "CACHE_LOOKUP failed");
         check(sm.transition(j1, VideoGenerationState.State.GENERATING, "start"), "GENERATING failed");
-        check(!sm.snapshot().previewReady(), "Preview shoul›İ™H™XYHY]ŠNÂˆÚXÚÊÛKœ›ÙÜ™\ÜÊŒKKLKYJK‘š\œİ™]šY]È›ÙÜ™\ÜÈÚİ[İXØÙYYŠNÂˆÚXÚÊÛKœÛ˜\Úİ
+        check(!sm.snapshot().previewReady(), "Preview should not be ready yet");
+        check(sm.progress(j1, 1, 10, 1, 0, true), "First preview progress should succeed");
+        check(sm.snapshot().state() == VideoGenerationState.State.PARTIALLY_READY, "Expected PARTIALLY_READY");
+        check(sm.snapshot().previewReady(), "Preview must be ready after first frame");
+        check(sm.transition(j1, VideoGenerationState.State.READY, "done"), "READY failed");
+        check(sm.promoteApplied(j1), "promoteApplied should succeed from READY");
+        check(sm.snapshot().state() == VideoGenerationState.State.APPLIED, "Expected APPLIED");
 
-Kœİ]J
-HOHšY[ÑÙ[™\˜][Û”İ]K”İ]K”T•PSWÔ‘PQK‘^XİYT•PSWÔ‘PQHŠNÂˆÚXÚÊÛKœÛ˜\Úİ
+        // Source replacement cancels/supersedes stale worker results
+        var s2 = sm.selectSource("def456");
+        long j2 = s2.jobId();
+        check(j2 > j1, "Job ID must monotonically increase");
+        check(!sm.transition(j1, VideoGenerationState.State.READY, "stale"), "Stale job transition must be rejected");
+        check(!sm.progress(j1, 10, 10, 10, 0, true), "Stale job progress must be rejected");
+        check(!sm.matches(j1, "abc123"), "Stale job must not match");
+        check(sm.matches(j2, "def456"), "Current job must match");
 
-Kœ™]šY]Ô™XYJ
-K”™]šY]È]\İ™H™XYHY\ˆš\œİœ˜[YHŠNÂˆÚXÚÊÛK˜[œÚ][ÛŠŒKšY[ÑÙ[™\˜][Û”İ]K”İ]K”‘PQK™Û™HŠK”‘PQH˜Z[YŠNÂˆÚXÚÊÛKœ›Û[İP\YY
-ŒJKœ›Û[İP\YYÚİ[İXØÙYYœ›ÛH‘PQHŠNÂˆÚXÚÊÛKœÛ˜\Úİ
+        // Invalid geometry handling
+        check(sm.transition(j2, VideoGenerationState.State.VALIDATING, "v"), "VALIDATING j2 failed");
+        check(sm.transition(j2, VideoGenerationState.State.INVALID_GEOMETRY, "rotated"), "INVALID_GEOMETRY failed");
+        check(sm.snapshot().state().isTerminal(), "INVALID_GEOMETRY must be terminal");
+        check(!sm.snapshot().previewReady(), "Preview must be false after invalid geometry");
+        check(!sm.promoteApplied(j2), "Cannot promote INVALID_GEOMETRY");
 
-Kœİ]J
-HOHšY[ÑÙ[™\˜][Û”İ]K”İ]KTQQ‘^XİYTQQŠNÂ‚ˆËÈÛİ\˜ÙH™\XÙ[Y[Ø[˜Ù[ËÜİ\\œÙY\Èİ[HÛÜšÙ\ˆ™\İ[Âˆ˜\ˆÌˆHÛKœÙ[XİÛİ\˜ÙJ™YMˆŠNÂˆÛ™ÈŒˆHÌ‹š›Ø’Y
+        // Cancellation & recovery
+        var s3 = sm.selectSource("ghi789");
+        long j3 = s3.jobId();
+        check(sm.transition(j3, VideoGenerationState.State.VALIDATING, "v"), "VALIDATING j3 failed");
+        check(sm.cancel(j3, "user switched"), "Cancel failed");
+        check(sm.snapshot().state() == VideoGenerationState.State.CANCELLED, "Expected CANCELLED");
+        check(!sm.transition(j3, VideoGenerationState.State.READY, "illegal"), "Illegal CANCELLED->READY must fail");
 
-NÂˆÚXÚÊŒˆˆŒK’›ØˆQ]\İ[Û›İÛšXØ[H[˜Ü™X\ÙHŠNÂˆÚXÚÊ\ÛK˜[œÚ][ÛŠŒKšY[ÑÙ[™\˜][Û”İ]K”İ]K”‘PQKœİ[HŠK”İ[H›Øˆ˜[œÚ][Ûˆ]\İ™H™Z™XİYŠNÂˆÚXÚÊ\ÛKœ›ÙÜ™\ÜÊŒKLLLYJK”İ[H›Øˆ›ÙÜ™\ÜÈ]\İ™H™Z™XİYŠNÂˆÚXÚÊ\ÛK›X]Ú\ÊŒK˜X˜ÌLŒÈŠK”İ[H›Øˆ]\İ›İX]ÚŠNÂˆÚXÚÊÛK›X]Ú\ÊŒ‹™YMˆŠKİ\œ™[›Øˆ]\İX]ÚŠNÂ‚ˆËÈ[˜[YÙ[ÛY]H[™[™ÂˆÚXÚÊÛK˜[œÚ][ÛŠŒ‹šY[ÑÙ[™\˜][Û”İ]K”İ]K•SQUS‘ËˆŠK•SQUS‘ÈŒˆ˜Z[YŠNÂˆÚXÚÊÛK˜[œÚ][ÛŠŒ‹šY[ÑÙ[™\˜][Û”İ]K”İ]K’S•SQÑÑSÓQU–Kœ›İ]YŠK’S•SQÑÑSÓQU–H˜Z[YŠNÂˆÚXÚÊÛKœÛ˜\Úİ
-
-Kœİ]J
-Kš\Õ\›Z[˜[
-
-K’S•SQÑÑSÓQU–H]\İ™H\›Z[˜[ŠNÂˆÚXÚÊ\ÛKœÛ˜\Úİ
-
-Kœ™]šY]Ô™XYJ
-K”™]šY]È]\İ™H˜[ÙHY\ˆ[˜[YÙ[ÛY]HŠNÂˆÚXÚÊ\ÛKœ›Û[İP\YY
-ŒŠKØ[››İ›Û[İHS•SQÑÑSÓQU–HŠNÂ‚ˆËÈØ[˜Ù[][Ûˆ	ˆ™XÛİ™\Bˆ˜\ˆÌÈHÛKœÙ[XİÛİ\˜ÙJ™ÚMÎHŠNÂˆÛ™ÈŒÈHÌËš›Ø’Y
-
-NÂˆÚXÚÊÛK˜[œÚ][ÛŠŒËšY[ÑÙ[™\˜][Û”İ]K”İ]K•SQUS‘ËˆŠK•SQUS‘ÈŒÈ˜Z[YŠNÂˆÚXÚÊÛK˜Ø[˜Ù[
-ŒË\Ù\ˆİÚ]ÚYŠKØ[˜Ù[˜Z[YŠNÂˆÚXÚÊÛKœÛ˜\Úİ
-
-Kœİ]J
-HOHšY[ÑÙ[™\˜][Û”İ]K”İ]KĞSÑSQ‘^XİYĞSÑSQŠNÂˆÚXÚÊ\ÛK˜[œÚ][ÛŠŒËšY[ÑÙ[™\˜][Û”İ]K”İ]K”‘PQKš[YØ[ŠK’[YØ[ĞSÑSQO”‘PQH]\İ˜Z[ŠNÂ‚ˆŞ\İ[K›İ]œš[Š”TÔÎˆ]\›Z[š\İXÈÙ[™\˜][Ûˆİ]HXXÚ[™Kİ[KZ›Øˆ™Z™Xİ[Û‹\X[™]šY]ËÙ[ÛY]H	ˆØ[˜Ù[][ÛˆŠNÂˆBŸB
+        System.out.println("PASS: deterministic generation state machine, stale-job rejection, partial preview, geometry & cancellation");
+    }
+}
