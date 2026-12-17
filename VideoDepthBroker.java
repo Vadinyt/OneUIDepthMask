@@ -17,7 +17,8 @@ import java.util.zip.*;
 
 /** Runs in :video_depth, never in the SystemUI process.
  * Supports both SystemUI (committed wallpaper) and Dressroom editor (uncommitted pending selection)
- * with deterministic state tracking, cooperative cancellation, schema-2 scaled masks, and progressive preview. */
+ * with a single authoritative VideoGenerationState machine, strict CACHE_LOOKUP enforcement,
+ * safe pending-vs-committed cancellation, adaptive frame sampling, schema-2 masks, and status thumbnail. */
 public final class VideoDepthBroker extends ContentProvider {
     static final Uri URI = Uri.parse("content://dev.denver.dressroomadvanced.video_depth");
     static final String TAG = "OneUIDepthMask";
@@ -39,15 +40,26 @@ public final class VideoDepthBroker extends ContentProvider {
     private File directory;
     private String running;
     private Future<?> activeFuture;
-    private volatile String activePreviewSha = "";
-    private volatile int completed, total, detections, reused;
-    private volatile boolean previewAvailable;
-    private volatile String generationState = "idle";
 
     @Override public boolean onCreate() {
         storage = getContext().createDeviceProtectedStorageContext();
         directory = new File(storage.getFilesDir(), "video-depth-cache");
+        recoverStateOnStart();
         return true;
+    }
+
+    private void recoverStateOnStart() {
+        try {
+            ensureDirectory();
+            String latest = prefs().getString("latest", "");
+            if (isValidSha(latest)) {
+                File zip = new File(directory, latest + ".zip");
+                File attempt = new File(directory, latest + ".attempt");
+                boolean validPack = verifyOrDeleteCorrupt(zip, latest);
+                stateMachine.recoverFromRestart(latest, validPack, attempt.isFile());
+                Log.i(TAG, "VIDEO_BROKER_RECOVERED state=" + stateMachine.snapshot().state().wireName());
+            }
+        } catch (RuntimeException ignored) {}
     }
 
     private String[] callingPackages() {
@@ -101,6 +113,15 @@ public final class VideoDepthBroker extends ContentProvider {
         return s != null && s.matches("[0-9a-f]{64}");
     }
 
+    private boolean transitionChecked(long jobId, VideoGenerationState.State target, String detail) {
+        boolean ok = stateMachine.transition(jobId, target, detail);
+        if (!ok) {
+            Log.w(TAG, "VIDEO_STATE_REJECTED job=" + jobId + " target=" + target.wireName()
+                    + " current=" + stateMachine.snapshot().state().wireName() + " detail=" + detail);
+        }
+        return ok;
+    }
+
     private boolean verifyOrDeleteCorrupt(File target, String expectedSha) {
         if (!target.isFile()) return false;
         try (VideoMaskPack check = new VideoMaskPack(target)) {
@@ -120,42 +141,45 @@ public final class VideoDepthBroker extends ContentProvider {
             activeFuture = null;
         }
         running = null;
-        previewAvailable = false;
-        activePreviewSha = "";
-        stateMachine.cancel(currentJob, reason);
+        if (!stateMachine.cancel(currentJob, reason)) {
+            Log.w(TAG, "VIDEO_CANCEL_SKIPPED job=" + currentJob + " reason=" + reason);
+        }
     }
 
     @Override public synchronized Bundle call(String method, String arg, Bundle extras) {
         if ("progress".equals(method)) {
             requireEditorOrSystemUi();
             ensureDirectory();
-            String requestedSha = isValidSha(arg) ? arg : prefs().getString("latest", "");
+            VideoGenerationState.Snapshot snap = stateMachine.snapshot();
+            String requestedSha = isValidSha(arg) ? arg
+                    : (!snap.sourceKey().isEmpty() ? snap.sourceKey() : prefs().getString("latest", ""));
             int currentMode = mode();
-            String status = currentMode == 2 ? "disabled" : currentMode == 0 ? "manual" : generationState;
-            boolean hasPreview = previewAvailable && requestedSha.equals(activePreviewSha)
+            String status = currentMode == 2 ? "disabled" : currentMode == 0 ? "manual" : snap.state().wireName();
+            boolean matchingJob = requestedSha.equals(snap.sourceKey());
+            boolean hasPreview = matchingJob && snap.previewReady()
+                    && isValidSha(requestedSha)
                     && new File(directory, requestedSha + ".preview.png").isFile();
-            if (currentMode == 1 && isValidSha(requestedSha)) {
+            if (currentMode == 1 && isValidSha(requestedSha) && !matchingJob) {
                 File zip = new File(directory, requestedSha + ".zip");
                 File attempt = new File(directory, requestedSha + ".attempt");
-                if (requestedSha.equals(running)) {
-                    status = hasPreview ? "partially_ready" : "generating";
-                } else if (zip.isFile()) {
+                if (zip.isFile()) {
                     status = "ready";
-                    hasPreview = true;
+                    hasPreview = new File(directory, requestedSha + ".preview.png").isFile();
                 } else if (attempt.isFile()) {
                     status = "failed";
                 } else if (running == null) {
-                    status = "waiting";
+                    status = "idle";
                 }
             }
             Bundle b = state(status);
             b.putString("sourceKey", requestedSha == null ? "" : requestedSha);
-            b.putInt("completed", completed);
-            b.putInt("total", total);
-            b.putInt("detections", detections);
-            b.putInt("reused", reused);
+            b.putInt("completed", matchingJob ? snap.completed() : 0);
+            b.putInt("total", matchingJob ? snap.total() : 0);
+            b.putInt("detections", matchingJob ? snap.detections() : 0);
+            b.putInt("reused", matchingJob ? snap.reused() : 0);
             b.putBoolean("previewReady", hasPreview);
-            b.putLong("jobId", stateMachine.activeJobId());
+            b.putBoolean("committed", matchingJob && snap.committed());
+            b.putLong("jobId", snap.jobId());
             return b;
         }
 
@@ -176,15 +200,13 @@ public final class VideoDepthBroker extends ContentProvider {
                 if (value == 2 && running != null) cancelRunningLocked("disabled");
             } else {
                 if (running != null) cancelRunningLocked("retry");
-                generationState = "waiting";
-                completed = total = detections = reused = 0;
-                previewAvailable = false;
                 if (isValidSha(arg)) {
                     new File(directory, arg + ".attempt").delete();
                 } else {
                     File[] markers = directory.listFiles((d, n) -> n.endsWith(".attempt"));
                     if (markers != null) for (File marker : markers) marker.delete();
                 }
+                stateMachine.selectSource("");
             }
             getContext().getContentResolver().notifyChange(URI, null);
             Bundle b = new Bundle();
@@ -194,13 +216,26 @@ public final class VideoDepthBroker extends ContentProvider {
 
         if ("cancel".equals(method)) {
             requireEditorOrSystemUi();
-            if (arg == null || arg.equals(running)) {
-                cancelRunningLocked("cancelled");
-                generationState = "idle";
-                getContext().getContentResolver().notifyChange(URI, null);
+            boolean onlyIfUncommitted = extras != null && extras.getBoolean("onlyIfUncommitted", false);
+            VideoGenerationState.Snapshot snap = stateMachine.snapshot();
+            boolean matchesTarget = arg == null || arg.equals(running) || arg.equals(snap.sourceKey());
+            boolean cancelled = false;
+            if (matchesTarget) {
+                if (onlyIfUncommitted) {
+                    if (stateMachine.shouldCancelOnEditorExit(snap.jobId())) {
+                        cancelRunningLocked("editor_exit_uncommitted");
+                        cancelled = true;
+                        getContext().getContentResolver().notifyChange(URI, null);
+                    }
+                } else if (running != null || snap.isActive()) {
+                    cancelRunningLocked("cancelled");
+                    cancelled = true;
+                    getContext().getContentResolver().notifyChange(URI, null);
+                }
             }
             Bundle b = new Bundle();
             b.putBoolean("ok", true);
+            b.putBoolean("cancelled", cancelled);
             return b;
         }
 
@@ -210,11 +245,22 @@ public final class VideoDepthBroker extends ContentProvider {
             String sha = isValidSha(arg) ? arg : prefs().getString("pending", "");
             if (!isValidSha(sha)) return state("invalid_source");
             prefs().edit().putString("latest", sha).putString("pending", "").apply();
-            stateMachine.promoteApplied(stateMachine.activeJobId());
-            getContext().getContentResolver().notifyChange(URI, null);
+            VideoGenerationState.Snapshot snap = stateMachine.snapshot();
+            boolean activeMatch = stateMachine.matches(snap.jobId(), sha);
+            boolean committedOk = activeMatch && stateMachine.markCommitted(snap.jobId());
             File target = new File(directory, sha + ".zip");
-            Bundle b = state(target.isFile() ? "applied" : (sha.equals(running) ? "generating" : "pending"));
+            String resultStatus;
+            if (target.isFile()) {
+                resultStatus = "applied";
+            } else if (sha.equals(running)) {
+                resultStatus = committedOk ? "generating" : "pending";
+            } else {
+                resultStatus = "pending";
+            }
+            getContext().getContentResolver().notifyChange(URI, null);
+            Bundle b = state(resultStatus);
             b.putString("sourceKey", sha);
+            b.putBoolean("committed", committedOk || target.isFile());
             b.putBoolean("ok", true);
             return b;
         }
@@ -222,7 +268,8 @@ public final class VideoDepthBroker extends ContentProvider {
         if ("previewFrame".equals(method)) {
             requireEditorOrSystemUi();
             ensureDirectory();
-            String sha = isValidSha(arg) ? arg : activePreviewSha;
+            VideoGenerationState.Snapshot snap = stateMachine.snapshot();
+            String sha = isValidSha(arg) ? arg : snap.sourceKey();
             if (!isValidSha(sha)) return state("missing");
             File preview = new File(directory, sha + ".preview.png");
             if (!preview.isFile() || preview.length() > VideoMaskPack.MAX_PNG) return state("missing");
@@ -265,21 +312,29 @@ public final class VideoDepthBroker extends ContentProvider {
         if (target.isFile()) {
             if (verifyOrDeleteCorrupt(target, arg)) {
                 try {
+                    VideoGenerationState.Snapshot hit = stateMachine.selectSource(arg);
+                    transitionChecked(hit.jobId(), VideoGenerationState.State.VALIDATING, "cache_hit_check");
+                    transitionChecked(hit.jobId(), VideoGenerationState.State.CACHE_LOOKUP, "cache_hit");
+                    transitionChecked(hit.jobId(),
+                            fromEditor ? VideoGenerationState.State.READY : VideoGenerationState.State.APPLIED,
+                            "cache_ready");
                     Bundle b = state("ready");
                     b.putParcelable("pack", ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY));
+                    b.putLong("jobId", hit.jobId());
                     target.setLastModified(System.currentTimeMillis());
                     return b;
                 } catch (IOException e) {
                     return state("cache_unreadable");
                 }
             }
-            // Corrupt cache was deleted; allow regeneration cleanly.
             attempt.delete();
         }
 
-        if (arg.equals(running)) return state(previewAvailable ? "partially_ready" : "generating");
+        if (arg.equals(running)) {
+            VideoGenerationState.Snapshot current = stateMachine.snapshot();
+            return state(current.previewReady() ? "partially_ready" : current.state().wireName());
+        }
 
-        // If the user switched videos in the editor, cancel obsolete work immediately.
         if (running != null && fromEditor) {
             cancelRunningLocked("superseded");
         } else if (running != null) {
@@ -293,7 +348,6 @@ public final class VideoDepthBroker extends ContentProvider {
         if (fd == null) return state("no_media");
         try {
             if (fromEditor) attempt.delete();
-            // Persist the attempt marker before JNI starts so a native crash cannot loop endlessly.
             if (!attempt.createNewFile()) {
                 fd.close();
                 return state("failed_retry_in_editor");
@@ -305,14 +359,18 @@ public final class VideoDepthBroker extends ContentProvider {
                 fd.close();
             }
             VideoGenerationState.Snapshot snap = stateMachine.selectSource(arg);
-            final long token = activeJobToken.incrementAndGet();
             final long jobId = snap.jobId();
-            stateMachine.transition(jobId, VideoGenerationState.State.VALIDATING, "received");
+            if (!transitionChecked(jobId, VideoGenerationState.State.VALIDATING, "received")
+                    || !transitionChecked(jobId, VideoGenerationState.State.CACHE_LOOKUP, "cache_miss")) {
+                copy.close();
+                attempt.delete();
+                return state("submit_failed");
+            }
+            if (!fromEditor) {
+                stateMachine.markCommitted(jobId);
+            }
+            final long token = activeJobToken.incrementAndGet();
             running = arg;
-            activePreviewSha = arg;
-            completed = total = detections = reused = 0;
-            previewAvailable = false;
-            generationState = "generating";
             activeFuture = work.submit(() -> generate(arg, w, h, copy, target, attempt, token, jobId));
             Bundle b = state("generating");
             b.putLong("jobId", jobId);
@@ -333,7 +391,6 @@ public final class VideoDepthBroker extends ContentProvider {
             if (isCancelled(token)) throw new InterruptedException("Superseded before start");
             Log.i(TAG, "VIDEO_AUTO_GENERATING sha=" + sha.substring(0, 8));
 
-            // Single-pass stream copy + inline SHA-256 hashing (eliminates redundant 64 MiB re-read).
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             try (InputStream in = new ParcelFileDescriptor.AutoCloseInputStream(fd);
                  OutputStream out = new FileOutputStream(media)) {
@@ -349,7 +406,9 @@ public final class VideoDepthBroker extends ContentProvider {
                 }
             }
             if (!sha.equals(VideoMaskPack.toHex(md.digest()))) throw new IOException("video changed");
-            stateMachine.transition(jobId, VideoGenerationState.State.GENERATING, "segmenting");
+            if (!transitionChecked(jobId, VideoGenerationState.State.GENERATING, "segmenting")) {
+                throw new InterruptedException("Invalid state transition to GENERATING");
+            }
 
             ApplicationInfo info = getContext().getPackageManager().getApplicationInfo(EDITOR, 0);
             if ((info.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) == 0)
@@ -367,7 +426,6 @@ public final class VideoDepthBroker extends ContentProvider {
             try (VideoMaskPack check = new VideoMaskPack(temp)) {
                 if (!sha.equals(check.sha256) || check.width != w || check.height != h)
                     throw new IOException("Pack validation failed");
-                // Validate first and last entries to confirm readable PNG structure without re-reading every frame.
                 check.png(0);
                 if (check.unique > 1) check.png(check.unique - 1);
             }
@@ -375,17 +433,18 @@ public final class VideoDepthBroker extends ContentProvider {
                 throw new IOException("Cache publish failed");
             attempt.delete();
             trim(target);
-            stateMachine.transition(jobId, VideoGenerationState.State.READY, "ready");
-            generationState = "ready";
-            Log.i(TAG, "VIDEO_AUTO_READY detections=" + detections + " reused=" + reused);
+            // If job was confirmed while generating, transition(READY) auto-promotes to APPLIED.
+            transitionChecked(jobId, VideoGenerationState.State.READY, "ready");
+            VideoGenerationState.Snapshot done = stateMachine.snapshot();
+            Log.i(TAG, "VIDEO_AUTO_READY state=" + done.state().wireName()
+                    + " detections=" + done.detections() + " reused=" + done.reused());
         } catch (InterruptedException cancelled) {
             stateMachine.cancel(jobId, cancelled.getMessage());
             Log.i(TAG, "VIDEO_AUTO_CANCELLED " + cancelled.getMessage());
             attempt.delete();
         } catch (Exception | LinkageError e) {
             if (!isCancelled(token)) {
-                stateMachine.transition(jobId, VideoGenerationState.State.FAILED, e.getMessage());
-                generationState = "failed";
+                transitionChecked(jobId, VideoGenerationState.State.FAILED, e.getMessage());
                 Log.w(TAG, "VIDEO_AUTO_FAILED " + e.getClass().getSimpleName() + ": " + e.getMessage());
             }
         } finally {
@@ -451,7 +510,7 @@ public final class VideoDepthBroker extends ContentProvider {
             int durationMs = Integer.parseInt(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
             String rotation = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
             if (durationMs < 1 || durationMs > 30000 || (rotation != null && !"0".equals(rotation))) {
-                stateMachine.transition(jobId, VideoGenerationState.State.INVALID_GEOMETRY, "unsupported duration or rotation");
+                transitionChecked(jobId, VideoGenerationState.State.INVALID_GEOMETRY, "unsupported duration or rotation");
                 throw new IOException("Unsupported duration or rotation");
             }
             int track = -1;
@@ -471,21 +530,22 @@ public final class VideoDepthBroker extends ContentProvider {
                 if (t < durationMs * 1000L) points.add(t);
             } while (extractor.advance());
             if (points.isEmpty()) throw new IOException("No timestamps");
-            ArrayList<Long> selected = VideoFramePolicy.select(points, 250000);
-            if (selected.isEmpty() || selected.size() > 121) throw new IOException("Unsupported timeline");
+            ArrayList<Long> selected = VideoFramePolicy.selectAdaptive(
+                    points, VideoFramePolicy.BASE_INTERVAL_US, VideoFramePolicy.MAX_SAMPLES);
+            if (selected.isEmpty() || selected.size() > VideoFramePolicy.MAX_SAMPLES)
+                throw new IOException("Unsupported timeline");
             int metadataW = Integer.parseInt(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
             int metadataH = Integer.parseInt(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
             if (metadataW != w || metadataH != h) {
-                stateMachine.transition(jobId, VideoGenerationState.State.INVALID_GEOMETRY, "decoder geometry differs");
+                transitionChecked(jobId, VideoGenerationState.State.INVALID_GEOMETRY, "decoder geometry differs");
                 throw new IOException("Decoder geometry differs");
             }
 
-            // Encode masks at inference resolution (schema 2): ~7-10x faster PNG encode, smaller packs & faster IPC.
             float scale = Math.min(1f, 720f / Math.max(w, h));
             int iw = Math.max(1, Math.round(w * scale));
             int ih = Math.max(1, Math.round(h * scale));
-            completed = detections = reused = 0;
-            total = selected.size();
+            int totalFrames = selected.size();
+            int localDetections = 0, localReused = 0;
 
             int[] reference = null;
             int[] thumbBuffer = new int[4096];
@@ -513,7 +573,6 @@ public final class VideoDepthBroker extends ContentProvider {
                             if (frame == null || frame.getWidth() != w || frame.getHeight() != h)
                                 throw new IOException("Decoder geometry differs");
                         }
-                        // Avoid redundant scaling when getScaledFrameAtTime already produced iw x ih.
                         if (frame.getWidth() == iw && frame.getHeight() == ih) {
                             input = frame;
                         } else {
@@ -527,18 +586,19 @@ public final class VideoDepthBroker extends ContentProvider {
                         if (input == null) throw new IOException("Decoder bitmap unavailable");
 
                         thumbnail(input, thumbBuffer);
-                        if (referenceUseful && referenceIndex >= 0
+                        boolean sceneChange = reference != null && VideoFramePolicy.isSceneChange(reference, thumbBuffer);
+                        if (!sceneChange && referenceUseful && referenceIndex >= 0
                                 && VideoFramePolicy.reuse(reference, thumbBuffer, pts - referencePts)) {
                             timeline.append(pts).append('\t').append(referenceIndex).append('\n');
-                            reused++;
+                            localReused++;
                             valid++;
-                            completed = ++frameIndex;
-                            stateMachine.progress(jobId, completed, total, detections, reused, firstPreviewWritten);
-                            if (frameIndex % 12 == 0) Log.i(TAG, "VIDEO_AUTO_PROGRESS " + frameIndex + "/" + selected.size());
+                            frameIndex++;
+                            stateMachine.progress(jobId, frameIndex, totalFrames, localDetections, localReused, firstPreviewWritten);
+                            if (frameIndex % 12 == 0) Log.i(TAG, "VIDEO_AUTO_PROGRESS " + frameIndex + "/" + totalFrames);
                             continue;
                         }
 
-                        detections++;
+                        localDetections++;
                         mask = MaskAlpha.detect(detector, input, "video frame");
                         boolean useful = mask != null && !MaskAlpha.bounds(mask).isEmpty();
                         if (useful && mask.getWidth() == iw && mask.getHeight() == ih && mask.hasAlpha()) {
@@ -553,7 +613,6 @@ public final class VideoDepthBroker extends ContentProvider {
                         }
 
                         if (useful) {
-                            // Fast bulk row-buffer coverage scan instead of per-pixel getPixel().
                             int covered = 0, sampled = 0;
                             for (int y = 0; y < ih; y += 4) {
                                 encodedMask.getPixels(rowBuffer, 0, iw, 0, y, iw, 1);
@@ -583,15 +642,12 @@ public final class VideoDepthBroker extends ContentProvider {
                         }
                         timeline.append(pts).append('\t').append(index).append('\n');
 
-                        // Publish first usable mask immediately for progressive editor preview.
                         if (useful && !firstPreviewWritten) {
                             try (FileOutputStream pout = new FileOutputStream(previewTemp)) {
                                 pout.write(png);
                             }
                             if (previewTemp.renameTo(previewFile)) {
                                 firstPreviewWritten = true;
-                                previewAvailable = true;
-                                generationState = "partially_ready";
                                 getContext().getContentResolver().notifyChange(URI, null);
                             }
                         }
@@ -601,9 +657,9 @@ public final class VideoDepthBroker extends ContentProvider {
                         referencePts = pts;
                         referenceIndex = index;
                         referenceUseful = useful;
-                        completed = ++frameIndex;
-                        stateMachine.progress(jobId, completed, total, detections, reused, firstPreviewWritten);
-                        if (frameIndex % 12 == 0) Log.i(TAG, "VIDEO_AUTO_PROGRESS " + frameIndex + "/" + selected.size());
+                        frameIndex++;
+                        stateMachine.progress(jobId, frameIndex, totalFrames, localDetections, localReused, firstPreviewWritten);
+                        if (frameIndex % 12 == 0) Log.i(TAG, "VIDEO_AUTO_PROGRESS " + frameIndex + "/" + totalFrames);
                     } finally {
                         if (encodedMask != null && encodedMask != mask && encodedMask != input && encodedMask != frame)
                             encodedMask.recycle();
