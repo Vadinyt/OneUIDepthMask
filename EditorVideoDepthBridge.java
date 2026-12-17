@@ -56,6 +56,9 @@ final class EditorVideoDepthBridge {
 
     private static volatile boolean installed;
     private static volatile boolean available;
+    private static volatile boolean previewEnabled = true;
+    private static final java.util.concurrent.atomic.AtomicInteger IN_FLIGHT_IDX = new java.util.concurrent.atomic.AtomicInteger(-1);
+    private static final java.util.concurrent.atomic.AtomicInteger PENDING_IDX = new java.util.concurrent.atomic.AtomicInteger(-1);
     private static volatile Method getPositionMethod;
     private static volatile Method getDurationMethod;
     private static volatile Method getWhichMethod;
@@ -161,6 +164,7 @@ final class EditorVideoDepthBridge {
         if (context == null || sha == null || !sha.matches("[0-9a-f]{64}")) return;
         Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         appRef = new WeakReference<>(app);
+        previewEnabled = true;
         if (!sha.equals(activeSha)) {
             SESSION_TOKEN.incrementAndGet();
             MASK_CACHE.evictAll();
@@ -222,7 +226,7 @@ final class EditorVideoDepthBridge {
     }
 
     private static void onFrameUpdated(Object listener) {
-        if (!available || activeSha.isEmpty()) return;
+        if (!available || !previewEnabled || activeSha.isEmpty()) return;
         long now = SystemClock.elapsedRealtime();
         if (now - lastSampleMs < MIN_SAMPLE_MS) return;
         lastSampleMs = now;
@@ -268,7 +272,7 @@ final class EditorVideoDepthBridge {
             if (cached != null) {
                 applyMaskToEditorClock(idx, cached);
             } else {
-                fetchAndApplyMaskAsync(SESSION_TOKEN.get(), activeSha, activeJobId, idx);
+                scheduleMaskFetch(SESSION_TOKEN.get(), activeSha, activeJobId, idx);
             }
         } catch (ReflectiveOperationException | RuntimeException ignored) {}
     }
@@ -324,6 +328,14 @@ final class EditorVideoDepthBridge {
         });
     }
 
+    private static void scheduleMaskFetch(long token, String sha, long jobId, int idx) {
+        if (IN_FLIGHT_IDX.compareAndSet(-1, idx)) {
+            fetchAndApplyMaskAsync(token, sha, jobId, idx);
+        } else {
+            PENDING_IDX.set(idx); // Conflate rapid seeks/updates to the latest requested index.
+        }
+    }
+
     private static void fetchAndApplyMaskAsync(long token, String sha, long jobId, int idx) {
         final Context app = appRef.get();
         if (app == null) return;
@@ -348,11 +360,18 @@ final class EditorVideoDepthBridge {
                 if (token != SESSION_TOKEN.get() || !sha.equals(activeSha)) return;
                 MASK_CACHE.put(idx, prepared);
                 MAIN.post(() -> {
-                    if (token == SESSION_TOKEN.get() && sha.equals(activeSha)) {
+                    if (previewEnabled && token == SESSION_TOKEN.get() && sha.equals(activeSha)) {
                         applyMaskToEditorClock(idx, prepared);
                     }
                 });
-            } catch (Exception | LinkageError ignored) {}
+            } catch (Exception | LinkageError ignored) {
+            } finally {
+                IN_FLIGHT_IDX.set(-1);
+                int next = PENDING_IDX.getAndSet(-1);
+                if (next >= 0 && next != idx && previewEnabled && token == SESSION_TOKEN.get() && sha.equals(activeSha)) {
+                    scheduleMaskFetch(token, sha, jobId, next);
+                }
+            }
         });
     }
 
@@ -372,6 +391,9 @@ final class EditorVideoDepthBridge {
     }
 
     static void clearPreview() {
+        previewEnabled = false;
+        SESSION_TOKEN.incrementAndGet();
+        PENDING_IDX.set(-1);
         View clockPreview = clockPreviewRef.get();
         if (clockPreview != null) {
             MAIN.post(() -> DepthEffects.clearVideo(clockPreview));
