@@ -41,6 +41,10 @@ final class VideoDepthEditorController {
     private static volatile String submittedSourceSha = "";
     private static volatile String committedSourceSha = "";
     private static volatile String failedSourceSha = "";
+    private static volatile String activeSourceFingerprint = "";
+    private static volatile String failedSourceKey = "";
+    private static volatile long lastRetryLogMs = 0L;
+    private static final long RETRY_LOG_MIN_INTERVAL_MS = 5_000L;
     private static volatile WeakReference<Context> lastAppContext = new WeakReference<>(null);
 
     private VideoDepthEditorController() {}
@@ -54,14 +58,47 @@ final class VideoDepthEditorController {
         observeSourceKey(null, key);
     }
 
+    static String sourceFingerprint(String rawKey) {
+        if (rawKey == null || rawKey.isEmpty()) return "";
+        if (!rawKey.startsWith("content://") && !rawKey.startsWith("file://")) {
+            File f = new File(rawKey);
+            if (f.isFile()) {
+                return rawKey + "#" + f.length() + "#" + f.lastModified();
+            }
+        }
+        return rawKey;
+    }
+
+    private static void logRetrySuppressedRateLimited(String sha, String reason) {
+        long now = System.currentTimeMillis();
+        if (now - lastRetryLogMs >= RETRY_LOG_MIN_INTERVAL_MS) {
+            lastRetryLogMs = now;
+            Log.i(TAG, "VIDEO_RETRY_SUPPRESSED sha=" + sha.substring(0, Math.min(8, sha.length())) + " " + reason);
+        }
+        StartupProfiler.recordSourceDeduplicated(sha, reason);
+    }
+
     static void observeSourceKey(Context context, String key) {
         String safe = key == null ? "" : key;
-        if (safe.equals(activeSourceKey) && !submittedSourceSha.isEmpty()) return;
-        if (!safe.equals(activeSourceKey)) {
+        String fp = sourceFingerprint(safe);
+        // Early session deduplication BEFORE opening any FD, hashing, metadata extraction, or IPC.
+        if (!safe.isEmpty() && fp.equals(activeSourceFingerprint)) {
+            if (!submittedSourceSha.isEmpty()) {
+                StartupProfiler.recordSourceDeduplicated(safe, "session_submitted");
+                return;
+            }
+            if (safe.equals(failedSourceKey) && !failedSourceSha.isEmpty()) {
+                logRetrySuppressedRateLimited(failedSourceSha, "reason=early_failed_dedup");
+                return;
+            }
+        }
+        if (!fp.equals(activeSourceFingerprint)) {
             activeSourceKey = safe;
+            activeSourceFingerprint = fp;
             activeSourceSha = "";
             submittedSourceSha = "";
             failedSourceSha = "";
+            failedSourceKey = "";
         }
         final long gen = SOURCE_GEN.incrementAndGet();
         if (safe.isEmpty() || context == null) return;
@@ -117,7 +154,7 @@ final class VideoDepthEditorController {
 
                 if (gen != SOURCE_GEN.get()) return;
                 if (!manualRetry && sha.equals(failedSourceSha)) {
-                    Log.i(TAG, "VIDEO_RETRY_SUPPRESSED sha=" + sha.substring(0, 8) + " reason=editor_failed_cache");
+                    logRetrySuppressedRateLimited(sha, "reason=editor_failed_cache");
                     return;
                 }
                 if (!manualRetry && sha.equals(submittedSourceSha)) return;
@@ -170,8 +207,9 @@ final class VideoDepthEditorController {
                     } else if ("failed".equals(status) || "invalid_geometry".equals(status)
                             || "unsupported_geometry".equals(status) || "failed_retry_in_editor".equals(status)) {
                         failedSourceSha = sha;
+                        failedSourceKey = rawKey;
                         submittedSourceSha = "";
-                        Log.i(TAG, "VIDEO_RETRY_SUPPRESSED sha=" + sha.substring(0, 8) + " status=" + status);
+                        logRetrySuppressedRateLimited(sha, "status=" + status);
                     } else {
                         activeSourceSha = "";
                         submittedSourceSha = "";
@@ -336,6 +374,8 @@ final class VideoDepthEditorController {
         final String committedSha = committedSourceSha;
         SOURCE_GEN.incrementAndGet();
         activeSourceKey = "";
+        activeSourceFingerprint = "";
+        failedSourceKey = "";
         activeSourceSha = "";
         submittedSourceSha = "";
         committedSourceSha = "";
