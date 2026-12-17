@@ -11,6 +11,7 @@ import android.util.Log;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.security.MessageDigest;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -20,8 +21,9 @@ import java.util.function.IntConsumer;
 
 /**
  * Non-blocking editor controller for Dressroom (com.samsung.android.app.dressroom).
- * Eliminates all synchronous cross-process ContentResolver.call() IPC from the UI thread
- * and wires uncommitted editor video selection directly into VideoDepthBroker.
+ * Eliminates synchronous cross-process ContentResolver.call() IPC from the UI thread,
+ * tracks pending vs. committed video sources distinctly, and cancels uncommitted work
+ * safely on editor shutdown without aborting confirmed wallpaper generations.
  */
 final class VideoDepthEditorController {
     private static final String TAG = "OneUIDepthMask";
@@ -36,6 +38,8 @@ final class VideoDepthEditorController {
     private static volatile int cachedMode = -1;
     private static volatile String activeSourceKey = "";
     private static volatile String activeSourceSha = "";
+    private static volatile String committedSourceSha = "";
+    private static volatile WeakReference<Context> lastAppContext = new WeakReference<>(null);
 
     private VideoDepthEditorController() {}
 
@@ -54,15 +58,20 @@ final class VideoDepthEditorController {
         activeSourceSha = "";
         final long gen = SOURCE_GEN.incrementAndGet();
         if (safe.isEmpty() || context == null) return;
-        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final Context app = appContext(context);
+        lastAppContext = new WeakReference<>(app);
         submitEditorVideoAsync(app, safe, gen);
+    }
+
+    private static Context appContext(Context context) {
+        Context app = context.getApplicationContext();
+        return app != null ? app : context;
     }
 
     private static void submitEditorVideoAsync(Context app, String rawKey, long gen) {
         IO.execute(() -> {
             if (gen != SOURCE_GEN.get()) return;
             try {
-                // Only submit when automatic video depth mode is enabled.
                 int currentMode = cachedMode;
                 if (currentMode < 0) {
                     currentMode = VideoDepthBroker.readMode(app);
@@ -70,13 +79,12 @@ final class VideoDepthEditorController {
                 }
                 if (currentMode != 1 || gen != SOURCE_GEN.get()) return;
 
-                ParcelFileDescriptor fd = openVideoFd(app, rawKey);
-                if (fd == null) return;
-                try {
+                String sha;
+                try (ParcelFileDescriptor fd = openVideoFd(app, rawKey)) {
+                    if (fd == null) return;
                     long statSize = fd.getStatSize();
                     if (statSize > VideoDepthBroker.LIMIT) return;
 
-                    // Compute SHA-256 of the uncommitted video source off the UI thread.
                     MessageDigest md = MessageDigest.getInstance("SHA-256");
                     try (InputStream in = new FileInputStream(fd.getFileDescriptor())) {
                         byte[] buf = new byte[65536];
@@ -90,40 +98,38 @@ final class VideoDepthEditorController {
                         }
                         if (total <= 0) return;
                     }
-                    String sha = VideoMaskPack.toHex(md.digest());
-                    if (gen != SOURCE_GEN.get()) return;
-                    activeSourceSha = sha;
+                    sha = VideoMaskPack.toHex(md.digest());
+                }
 
-                    // Re-open FD to read video geometry cleanly after stream hashing.
-                    int w = 0, h = 0;
-                    ParcelFileDescriptor submitFd = openVideoFd(app, rawKey);
+                if (gen != SOURCE_GEN.get()) return;
+                // Avoid duplicate submissions for the exact same uncommitted SHA.
+                if (sha.equals(activeSourceSha)) return;
+                activeSourceSha = sha;
+
+                int w = 0, h = 0;
+                try (ParcelFileDescriptor submitFd = openVideoFd(app, rawKey)) {
                     if (submitFd == null) return;
+                    MediaMetadataRetriever mmr = new MediaMetadataRetriever();
                     try {
-                        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
-                        try {
-                            mmr.setDataSource(submitFd.getFileDescriptor());
-                            String ws = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
-                            String hs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
-                            if (ws != null && hs != null) {
-                                w = Integer.parseInt(ws);
-                                h = Integer.parseInt(hs);
-                            }
-                        } finally {
-                            mmr.release();
+                        mmr.setDataSource(submitFd.getFileDescriptor());
+                        String ws = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+                        String hs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+                        if (ws != null && hs != null) {
+                            w = Integer.parseInt(ws);
+                            h = Integer.parseInt(hs);
                         }
-                        if (gen != SOURCE_GEN.get() || w < 1 || h < 1) return;
-
-                        Bundle extras = new Bundle();
-                        extras.putInt("width", w);
-                        extras.putInt("height", h);
-                        extras.putParcelable("media", submitFd);
-                        app.getContentResolver().call(VideoDepthBroker.URI, "submitEditor", sha, extras);
-                        Log.i(TAG, "VIDEO_EDITOR_SUBMITTED sha=" + sha.substring(0, 8) + " " + w + "x" + h);
                     } finally {
-                        try { submitFd.close(); } catch (Exception ignored) {}
+                        mmr.release();
                     }
-                } finally {
-                    try { fd.close(); } catch (Exception ignored) {}
+                    if (gen != SOURCE_GEN.get() || w < 1 || h < 1) return;
+
+                    Bundle extras = new Bundle();
+                    extras.putInt("width", w);
+                    extras.putInt("height", h);
+                    extras.putParcelable("media", submitFd);
+                    Bundle reply = app.getContentResolver().call(VideoDepthBroker.URI, "submitEditor", sha, extras);
+                    String status = reply == null ? "no_reply" : reply.getString("status", "unknown");
+                    Log.i(TAG, "VIDEO_EDITOR_SUBMITTED sha=" + sha.substring(0, 8) + " " + w + "x" + h + " status=" + status);
                 }
             } catch (Exception | LinkageError error) {
                 Log.i(TAG, "VIDEO_EDITOR_SUBMIT_SKIPPED " + error.getClass().getSimpleName());
@@ -145,7 +151,8 @@ final class VideoDepthEditorController {
     }
 
     static void readModeAsync(Context context, IntConsumer callback) {
-        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final Context app = appContext(context);
+        lastAppContext = new WeakReference<>(app);
         IO.execute(() -> {
             int result = cachedMode;
             try {
@@ -160,12 +167,14 @@ final class VideoDepthEditorController {
     }
 
     static void setModeAsync(Context context, int mode, Consumer<Boolean> callback, Consumer<Throwable> onError) {
-        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final Context app = appContext(context);
+        lastAppContext = new WeakReference<>(app);
         IO.execute(() -> {
             try {
                 VideoDepthBroker.setMode(app, mode);
                 cachedMode = mode;
                 if (mode == 1 && !activeSourceKey.isEmpty()) {
+                    activeSourceSha = "";
                     submitEditorVideoAsync(app, activeSourceKey, SOURCE_GEN.incrementAndGet());
                 }
                 MAIN.post(() -> { if (callback != null) callback.accept(true); });
@@ -179,13 +188,15 @@ final class VideoDepthEditorController {
     }
 
     static void retryAsync(Context context, String sha, Runnable onDone, Consumer<Throwable> onError) {
-        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final Context app = appContext(context);
+        lastAppContext = new WeakReference<>(app);
         IO.execute(() -> {
             try {
                 String targetSha = sha != null && sha.matches("[0-9a-f]{64}") ? sha : activeSourceSha;
                 app.getContentResolver().call(VideoDepthBroker.URI, "retry",
                         targetSha.matches("[0-9a-f]{64}") ? targetSha : null, null);
                 if (!activeSourceKey.isEmpty()) {
+                    activeSourceSha = "";
                     submitEditorVideoAsync(app, activeSourceKey, SOURCE_GEN.incrementAndGet());
                 }
                 MAIN.post(() -> { if (onDone != null) onDone.run(); });
@@ -196,29 +207,41 @@ final class VideoDepthEditorController {
     }
 
     static void cancelAsync(Context context, String sha) {
-        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        cancelAsync(context, sha, false);
+    }
+
+    static void cancelAsync(Context context, String sha, boolean onlyIfUncommitted) {
+        final Context app = appContext(context);
         IO.execute(() -> {
             try {
-                String targetSha = sha != null && sha.matches("[0-9a-f]{64}") ? sha : activeSourceSha;
-                app.getContentResolver().call(VideoDepthBroker.URI, "cancel",
-                        targetSha.matches("[0-9a-f]{64}") ? targetSha : null, null);
+                String targetSha = sha != null && sha.matches("[0-9a-f]{64}") ? sha : null;
+                Bundle extras = new Bundle();
+                extras.putBoolean("onlyIfUncommitted", onlyIfUncommitted);
+                app.getContentResolver().call(VideoDepthBroker.URI, "cancel", targetSha, extras);
             } catch (RuntimeException | LinkageError ignored) {}
         });
     }
 
     static void promoteAsync(Context context, String sha) {
-        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final Context app = appContext(context);
+        lastAppContext = new WeakReference<>(app);
+        final String targetSha = sha != null && sha.matches("[0-9a-f]{64}") ? sha : activeSourceSha;
+        if (targetSha.matches("[0-9a-f]{64}")) {
+            // Mark committed synchronously so an immediate shutdown() will not cancel this job.
+            committedSourceSha = targetSha;
+        }
         IO.execute(() -> {
             try {
-                String targetSha = sha != null && sha.matches("[0-9a-f]{64}") ? sha : activeSourceSha;
-                app.getContentResolver().call(VideoDepthBroker.URI, "promote",
+                Bundle reply = app.getContentResolver().call(VideoDepthBroker.URI, "promote",
                         targetSha.matches("[0-9a-f]{64}") ? targetSha : null, null);
+                String status = reply == null ? "no_reply" : reply.getString("status", "unknown");
+                Log.i(TAG, "VIDEO_EDITOR_PROMOTE status=" + status);
             } catch (RuntimeException | LinkageError ignored) {}
         });
     }
 
     static void fetchPreviewBytesAsync(Context context, String sha, Consumer<byte[]> callback) {
-        final Context app = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final Context app = appContext(context);
         IO.execute(() -> {
             byte[] data = null;
             try {
@@ -238,9 +261,20 @@ final class VideoDepthEditorController {
         });
     }
 
+    /** Called when Dressroom closes; cancels only uncommitted pending generation. */
     static void shutdown() {
+        shutdown(lastAppContext.get());
+    }
+
+    static void shutdown(Context context) {
+        final String pendingSha = activeSourceSha;
+        final String committedSha = committedSourceSha;
         SOURCE_GEN.incrementAndGet();
         activeSourceKey = "";
         activeSourceSha = "";
+        committedSourceSha = "";
+        if (context != null && pendingSha.matches("[0-9a-f]{64}") && !pendingSha.equals(committedSha)) {
+            cancelAsync(context, pendingSha, true);
+        }
     }
 }
