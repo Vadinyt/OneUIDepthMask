@@ -2,17 +2,16 @@ package dev.denver.dressroomadvanced;
 
 /**
  * Pure-Java deterministic generation state machine for video depth masks.
- * Single authoritative source of truth for job state, counters, preview readiness,
- * and pending-vs-committed confirmation lifecycle.
  *
- * Canonical progression:
- *   IDLE -> SOURCE_SELECTED -> VALIDATING -> CACHE_LOOKUP -> GENERATING -> PARTIALLY_READY -> READY -> APPLIED
- *
- * Legitimate shortcuts:
- *   CACHE_LOOKUP -> READY (cache hit)
- *   CACHE_LOOKUP -> APPLIED (cache hit for already-committed source)
- *
- * Direct VALIDATING -> GENERATING transitions are intentionally rejected.
+ * Separates three independent concerns:
+ *  1. Segmentation lifecycle (`state`):
+ *       IDLE -> SOURCE_SELECTED -> VALIDATING -> CACHE_LOOKUP -> GENERATING -> PARTIALLY_READY -> READY
+ *     (plus terminal states CANCELLED, FAILED, INVALID_GEOMETRY, SUPERSEDED).
+ *  2. Wallpaper commitment (`committed`):
+ *     Whether the user confirmed applying this video source. Confirmation NEVER terminates
+ *     segmentation and NEVER prematurely reports APPLIED before a complete validated pack is READY.
+ *  3. Runtime activation (`activated` / `State.APPLIED`):
+ *     Entered ONLY when BOTH a complete validated pack is READY AND `committed == true`.
  */
 final class VideoGenerationState {
     enum State {
@@ -69,6 +68,10 @@ final class VideoGenerationState {
         boolean isActive() {
             return state.isActive();
         }
+
+        boolean isActivated() {
+            return state == State.APPLIED;
+        }
     }
 
     private long nextJobId;
@@ -94,7 +97,7 @@ final class VideoGenerationState {
             case GENERATING -> to == State.PARTIALLY_READY || to == State.READY
                     || to == State.CANCELLED || to == State.FAILED || to == State.INVALID_GEOMETRY;
             case PARTIALLY_READY -> to == State.PARTIALLY_READY || to == State.READY
-                    || to == State.APPLIED || to == State.CANCELLED || to == State.FAILED;
+                    || to == State.CANCELLED || to == State.FAILED;
             case READY -> to == State.APPLIED || to == State.CANCELLED || to == State.FAILED;
             case APPLIED -> to == State.CANCELLED || to == State.FAILED || to == State.CACHE_LOOKUP;
             case CANCELLED, FAILED, INVALID_GEOMETRY, SUPERSEDED ->
@@ -146,18 +149,21 @@ final class VideoGenerationState {
 
     synchronized boolean transition(long jobId, State target, String detail) {
         if (jobId != activeJobId) return false;
-        // If this job was already confirmed by the user, READY auto-promotes straight to APPLIED.
-        State effective = (target == State.READY && committed) ? State.APPLIED : target;
-        if (!canTransition(state, effective)) return false;
-        state = effective;
+        // Validate the direct segmentation transition FIRST (fixes BUG-A: GENERATING -> READY -> APPLIED).
+        if (!canTransition(state, target)) return false;
+        state = target;
         if (detail != null) message = detail;
-        if (effective == State.PARTIALLY_READY || effective == State.READY || effective == State.APPLIED) {
+        if (target == State.PARTIALLY_READY || target == State.READY || target == State.APPLIED) {
             previewReady = true;
-        } else if (effective == State.CANCELLED || effective == State.FAILED
-                || effective == State.INVALID_GEOMETRY || effective == State.SUPERSEDED || effective == State.IDLE) {
+        } else if (target == State.CANCELLED || target == State.FAILED
+                || target == State.INVALID_GEOMETRY || target == State.SUPERSEDED || target == State.IDLE) {
             previewReady = false;
         }
-        if (effective == State.APPLIED) committed = true;
+        // Only promote to APPLIED once the complete validated pack reaches READY and user confirmed it.
+        if (target == State.READY && committed) {
+            state = State.APPLIED;
+        }
+        if (state == State.APPLIED) committed = true;
         return true;
     }
 
@@ -176,22 +182,24 @@ final class VideoGenerationState {
     }
 
     /**
-     * Records that the user has confirmed wallpaper application for this job.
-     * - If READY or PARTIALLY_READY -> transitions immediately to APPLIED.
-     * - If still validating/lookup/generating -> keeps active state with committed=true so
-     *   editor exit will NOT cancel it and READY will auto-promote to APPLIED.
+     * Records user confirmation of wallpaper application without terminating ongoing segmentation.
+     * - If READY -> immediately promotes to APPLIED (fixes BUG-A & BUG-B).
+     * - If GENERATING / PARTIALLY_READY / VALIDATING / CACHE_LOOKUP -> sets committed=true and
+     *   keeps the current segmentation state intact so progress updates continue normally and
+     *   transition(READY) auto-promotes to APPLIED upon completion.
      */
     synchronized boolean markCommitted(long jobId) {
         if (jobId != activeJobId) return false;
         if (state.isTerminal() || state == State.IDLE) return false;
         committed = true;
-        if (state == State.READY || state == State.PARTIALLY_READY) {
+        if (state == State.READY) {
             state = State.APPLIED;
             previewReady = true;
         }
         return true;
     }
 
+    /** Explicit runtime activation; allowed only from READY or already APPLIED. */
     synchronized boolean promoteApplied(long jobId) {
         if (jobId != activeJobId) return false;
         if (state == State.APPLIED) {
@@ -199,7 +207,7 @@ final class VideoGenerationState {
             previewReady = true;
             return true;
         }
-        if (state != State.READY && state != State.PARTIALLY_READY) return false;
+        if (state != State.READY) return false;
         state = State.APPLIED;
         previewReady = true;
         committed = true;
