@@ -88,6 +88,7 @@ def patch_module(s):
         }
         final long providerStartWall = StartupProfiler.elapsedNanos();
         final long providerStartCpu = StartupProfiler.threadCpuNanos();
+        DexMappingCache.retryAttachContextAsync(renderer);
         DexSignatures.cachedRun(() -> {
         HookTransaction previousInstallation = editorInstallation.get();
         try (HookTransaction transaction = new HookTransaction()) {
@@ -99,14 +100,18 @@ def patch_module(s):
             try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_clock_binding")) {
                 binding = ClockBinding.of(base);
             }
-            try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_variable_fonts")) {
-                VariableFonts.install(this, base, this::fontSettings);
+            if (!StartupProfiler.isHookGroupDisabled("disable_clock_hooks")) {
+                try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_variable_fonts")) {
+                    VariableFonts.install(this, base, this::fontSettings);
+                }
             }
             try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_depth_effects")) {
                 DepthEffects.install(this);
             }
-            try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_shadow_effects")) {
-                ShadowEffects.install(this);
+            if (!StartupProfiler.isHookGroupDisabled("disable_clock_hooks")) {
+                try (StartupProfiler.Span _s = StartupProfiler.beginGroup("provider_shadow_effects")) {
+                    ShadowEffects.install(this);
+                }
             }
             if (!binding.legacy) {
                 if (!StartupProfiler.isHookGroupDisabled("disable_blur_hooks")) {
@@ -173,11 +178,16 @@ def patch_module(s):
                     record(hook(onCreate)
                             .setId("dressroom-advanced.v055-editor-timing")
                             .intercept(chain -> {
+                                Object self = chain.getThisObject();
+                                if (self instanceof android.app.Activity preActivity) {
+                                    DexMappingCache.retryAttachContextAsync(preActivity);
+                                }
                                 long createStart = StartupProfiler.elapsedNanos();
+                                long createCpuStart = StartupProfiler.threadCpuNanos();
                                 Object res = chain.proceed();
                                 long createElapsed = StartupProfiler.elapsedNanos() - createStart;
-                                StartupProfiler.activityCreateEnd("EditMainActivity", createElapsed);
-                                Object self = chain.getThisObject();
+                                long createCpuElapsed = createCpuStart < 0L ? -1L : (StartupProfiler.threadCpuNanos() - createCpuStart);
+                                StartupProfiler.activityCreateEnd("EditMainActivity", createElapsed, createCpuElapsed);
                                 if (self instanceof android.app.Activity activity) {
                                     android.view.Window w = activity.getWindow();
                                     if (w != null && w.getDecorView() != null) {
@@ -222,6 +232,9 @@ def patch_runtime(s):
         '                                android.util.Log.i(\n'
         '                                        DressroomModule.TAG,\n'
         '                                        "Deferred provider installation starting");\n'
+        '                                if (StartupProfiler.isHookGroupDisabled("disable_all_hooks") || StartupProfiler.isHookGroupDisabled("disable_clock_hooks")) {\n'
+        '                                    return;\n'
+        '                                }\n'
         '                                DexSignatures.cachedRun(() -> {\n'
         '                                    try (StartupProfiler.Span _s = StartupProfiler.beginGroup("deferred_provider")) {\n'
         '                                        installProvider(\n'
@@ -645,7 +658,7 @@ def patch_dex_signatures(s):
             }
             List<Body> immutable = List.copyOf(result);
             if (FIND_CACHE.size() < FIND_CACHE_LIMIT) FIND_CACHE.put(cacheKey, immutable);
-            if (DexMappingCache.isConfigured()) DexMappingCache.put(cacheKey, serializeBodies(immutable));
+            if (DexMappingCache.isNamespaceActive()) DexMappingCache.put(cacheKey, serializeBodies(immutable));
             return immutable;
         }
         visitDex(source, bytes -> {
@@ -654,7 +667,7 @@ def patch_dex_signatures(s):
         });
         List<Body> immutable = List.copyOf(result);
         if (FIND_CACHE.size() < FIND_CACHE_LIMIT) FIND_CACHE.put(cacheKey, immutable);
-            if (DexMappingCache.isConfigured()) DexMappingCache.put(cacheKey, serializeBodies(immutable));
+            if (DexMappingCache.isNamespaceActive()) DexMappingCache.put(cacheKey, serializeBodies(immutable));
         return immutable;'''
     )
     return s

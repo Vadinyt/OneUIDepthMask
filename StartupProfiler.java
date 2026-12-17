@@ -8,7 +8,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Lightweight startup timing and Trace instrumentation for OneUIDepthMask v0.5.4.
+ * Lightweight startup timing and Trace instrumentation for OneUIDepthMask v0.5.6.
  *
  * Uses monotonic elapsedRealtimeNanos() and threadCpuTimeNanos() with Android Trace sections
  * where available. Produces structured logs for cold/warm editor startup attribution without
@@ -27,6 +27,7 @@ final class StartupProfiler {
     private static volatile boolean enabled = true;
     private static volatile long initBeginNs = 0L;
     private static volatile long initCompleteNs = 0L;
+    private static volatile long lastActivityCreateNs = 0L;
 
     private StartupProfiler() {}
 
@@ -105,6 +106,7 @@ final class StartupProfiler {
                         + " totalMs=" + formatMs(totalNs)
                         + " cacheHits=" + CACHE_HITS.get()
                         + " cacheMisses=" + CACHE_MISSES.get()
+                        + " " + DexMappingCache.telemetrySummary()
                         + " thread=" + threadLabel());
     }
 
@@ -122,15 +124,23 @@ final class StartupProfiler {
                         + " totalSinceInitBeginMs=" + (sinceInitBegin < 0L ? "n/a" : formatMs(sinceInitBegin))
                         + " cacheHits=" + CACHE_HITS.get()
                         + " cacheMisses=" + CACHE_MISSES.get()
+                        + " " + DexMappingCache.telemetrySummary()
                         + " thread=" + threadLabel());
     }
 
     static void activityCreateEnd(String activityName, long elapsedNs) {
+        activityCreateEnd(activityName, elapsedNs, -1L);
+    }
+
+    static void activityCreateEnd(String activityName, long elapsedNs, long cpuNs) {
+        lastActivityCreateNs = elapsedNs;
         if (!enabled) return;
         Log.i(
                 TAG,
                 "EDITOR_ACTIVITY_CREATE_END activity=" + activityName
                         + " elapsedMs=" + formatMs(elapsedNs)
+                        + " cpuMs=" + formatCpuMs(cpuNs)
+                        + " " + DexMappingCache.telemetrySummary()
                         + " thread=" + threadLabel());
     }
 
@@ -139,6 +149,15 @@ final class StartupProfiler {
         Log.i(
                 TAG,
                 "EDITOR_FIRST_DRAW surface=" + surfaceName
+                        + " elapsedMs=" + formatMs(elapsedNs)
+                        + " thread=" + threadLabel());
+    }
+
+    static void recordTransitionPhase(String phase, long elapsedNs) {
+        if (!enabled) return;
+        Log.i(
+                TAG,
+                "EDITOR_TRANSITION_PHASE phase=" + phase
                         + " elapsedMs=" + formatMs(elapsedNs)
                         + " thread=" + threadLabel());
     }
@@ -195,7 +214,11 @@ final class StartupProfiler {
         return DEDUP_COUNT.get();
     }
 
-    /** A6 diagnostic isolation flags via optional system properties (all default false = normal mode). */
+    static long lastActivityCreateNanos() {
+        return lastActivityCreateNs;
+    }
+
+    /** Diagnostic isolation flags via optional system properties (all default false = normal mode). */
     static boolean isHookGroupDisabled(String groupProp) {
         try {
             Class<?> sp = Class.forName("android.os.SystemProperties");
@@ -218,6 +241,7 @@ final class StartupProfiler {
     static void resetForTest() {
         initBeginNs = 0L;
         initCompleteNs = 0L;
+        lastActivityCreateNs = 0L;
         GROUP_DURATIONS_NS.clear();
     }
 
