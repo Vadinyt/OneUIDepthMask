@@ -8,7 +8,14 @@ import android.view.View;
 import android.widget.*;
 import java.util.concurrent.*;
 
-/** Reads broker counters and progressive preview matte off the UI thread; never polls while hidden. */
+/**
+ * Reads broker counters and displays a static progressive subject-mask status thumbnail
+ * off the UI thread. Never polls while hidden.
+ *
+ * Note (v0.5.1): Upstream Dressroom Advanced does not expose Samsung's internal editor
+ * video preview player/surface position, so this row honestly renders a status thumbnail
+ * rather than claiming to composite an animated preview on the native editor clock.
+ */
 final class VideoDepthProgressRow implements View.OnAttachStateChangeListener, Runnable {
     private static final ExecutorService IO = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "OneUI-depth-progress");
@@ -18,10 +25,10 @@ final class VideoDepthProgressRow implements View.OnAttachStateChangeListener, R
 
     private final TextView label;
     private final ProgressBar bar;
-    private final ImageView preview;
+    private final ImageView thumbnail;
     private int generation;
     private boolean pending;
-    private String loadedPreviewKey = "";
+    private String loadedThumbnailKey = "";
 
     private VideoDepthProgressRow(TextView text) {
         label = text;
@@ -29,10 +36,11 @@ final class VideoDepthProgressRow implements View.OnAttachStateChangeListener, R
         bar.setMax(100);
         bar.setVisibility(View.GONE);
 
-        preview = new ImageView(text.getContext());
-        preview.setAdjustViewBounds(true);
-        preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        preview.setVisibility(View.GONE);
+        thumbnail = new ImageView(text.getContext());
+        thumbnail.setAdjustViewBounds(true);
+        thumbnail.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        thumbnail.setContentDescription("Detected subject mask thumbnail (static status preview)");
+        thumbnail.setVisibility(View.GONE);
 
         if (text.getParent() instanceof LinearLayout parent) {
             int index = parent.indexOfChild(text);
@@ -51,7 +59,7 @@ final class VideoDepthProgressRow implements View.OnAttachStateChangeListener, R
             if (text.getLayoutParams() instanceof LinearLayout.LayoutParams old) {
                 plp.setMarginStart(old.getMarginStart());
             }
-            parent.addView(preview, index + 2, plp);
+            parent.addView(thumbnail, index + 2, plp);
         }
         label.addOnAttachStateChangeListener(this);
         if (label.isAttachedToWindow()) onViewAttachedToWindow(label);
@@ -69,8 +77,8 @@ final class VideoDepthProgressRow implements View.OnAttachStateChangeListener, R
         generation++;
         label.removeCallbacks(this);
         pending = false;
-        preview.setImageDrawable(null);
-        loadedPreviewKey = "";
+        thumbnail.setImageDrawable(null);
+        loadedThumbnailKey = "";
     }
 
     @Override public void run() {
@@ -101,22 +109,28 @@ final class VideoDepthProgressRow implements View.OnAttachStateChangeListener, R
                 int done = result == null ? 0 : result.getInt("completed");
                 int total = result == null ? 0 : result.getInt("total");
                 boolean previewReady = result != null && result.getBoolean("previewReady");
-                boolean active = "generating".equals(status) || "partially_ready".equals(status);
+                boolean committed = result != null && result.getBoolean("committed");
+                boolean active = "validating".equals(status) || "cache_lookup".equals(status)
+                        || "generating".equals(status) || "partially_ready".equals(status);
 
                 bar.setVisibility(active ? View.VISIBLE : View.GONE);
                 bar.setIndeterminate(active && total <= 0);
                 if (active && total > 0) bar.setProgress(Math.min(100, done * 100 / total), true);
 
                 String message = switch (status) {
-                    case "partially_ready" -> total > 0
-                            ? "Preview ready · analyzing: " + done + " / " + total
-                            : "Preview ready · finalizing depth…";
-                    case "generating" -> total > 0
-                            ? "Analyzing video depth: " + done + " / " + total
-                            : "Preparing video depth…";
+                    case "partially_ready" -> {
+                        String prefix = committed ? "Applied · finalizing depth: " : "Mask thumbnail ready · analyzing: ";
+                        yield total > 0 ? prefix + done + " / " + total : prefix + "working…";
+                    }
+                    case "generating" -> {
+                        String prefix = committed ? "Applied · analyzing depth: " : "Analyzing video depth: ";
+                        yield total > 0 ? prefix + done + " / " + total : prefix + "preparing…";
+                    }
+                    case "validating", "cache_lookup" -> committed ? "Applied · checking depth cache…" : "Checking video depth cache…";
                     case "ready" -> "Depth mask ready · confirm once to apply";
                     case "applied" -> "Depth mask applied";
-                    case "failed" -> "Detection failed. Tap Retry.";
+                    case "failed", "invalid_geometry" -> "Detection failed. Tap Retry.";
+                    case "cancelled" -> "Video depth generation cancelled";
                     case "disabled" -> "Video depth disabled";
                     case "manual" -> "Manual mask mode";
                     case "unavailable" -> "Video depth service unavailable";
@@ -124,8 +138,8 @@ final class VideoDepthProgressRow implements View.OnAttachStateChangeListener, R
                 };
                 if (!message.contentEquals(label.getText())) label.setText(message);
 
-                if (previewReady && sourceKey.matches("[0-9a-f]{64}") && !sourceKey.equals(loadedPreviewKey)) {
-                    loadedPreviewKey = sourceKey;
+                if (previewReady && sourceKey.matches("[0-9a-f]{64}") && !sourceKey.equals(loadedThumbnailKey)) {
+                    loadedThumbnailKey = sourceKey;
                     VideoDepthEditorController.fetchPreviewBytesAsync(c, sourceKey, bytes -> {
                         if (token != generation || !label.isAttachedToWindow()) return;
                         if (bytes != null && bytes.length > 0) {
@@ -137,17 +151,17 @@ final class VideoDepthProgressRow implements View.OnAttachStateChangeListener, R
                                         return;
                                     }
                                     if (bmp != null) {
-                                        preview.setImageBitmap(bmp);
-                                        preview.setVisibility(View.VISIBLE);
+                                        thumbnail.setImageBitmap(bmp);
+                                        thumbnail.setVisibility(View.VISIBLE);
                                     }
                                 });
                             });
                         }
                     });
-                } else if (!previewReady && preview.getVisibility() != View.GONE) {
-                    preview.setVisibility(View.GONE);
-                    preview.setImageDrawable(null);
-                    loadedPreviewKey = "";
+                } else if (!previewReady && thumbnail.getVisibility() != View.GONE) {
+                    thumbnail.setVisibility(View.GONE);
+                    thumbnail.setImageDrawable(null);
+                    loadedThumbnailKey = "";
                 }
 
                 label.postDelayed(this, active ? 750 : 2500);
