@@ -2,8 +2,17 @@ package dev.denver.dressroomadvanced;
 
 /**
  * Pure-Java deterministic generation state machine for video depth masks.
- * Thread-safe via synchronized transitions and immutable Snapshot reads.
- * Rejects stale worker results using monotonic job identifiers.
+ * Single authoritative source of truth for job state, counters, preview readiness,
+ * and pending-vs-committed confirmation lifecycle.
+ *
+ * Canonical progression:
+ *   IDLE -> SOURCE_SELECTED -> VALIDATING -> CACHE_LOOKUP -> GENERATING -> PARTIALLY_READY -> READY -> APPLIED
+ *
+ * Legitimate shortcuts:
+ *   CACHE_LOOKUP -> READY (cache hit)
+ *   CACHE_LOOKUP -> APPLIED (cache hit for already-committed source)
+ *
+ * Direct VALIDATING -> GENERATING transitions are intentionally rejected.
  */
 final class VideoGenerationState {
     enum State {
@@ -52,9 +61,13 @@ final class VideoGenerationState {
     }
 
     record Snapshot(long jobId, State state, String sourceKey, int completed, int total,
-                    int detections, int reused, boolean previewReady, String message) {
+                    int detections, int reused, boolean previewReady, boolean committed, String message) {
         boolean isStale(long currentJobId) {
             return jobId != currentJobId;
+        }
+
+        boolean isActive() {
+            return state.isActive();
         }
     }
 
@@ -64,6 +77,7 @@ final class VideoGenerationState {
     private String sourceKey = "";
     private int completed, total, detections, reused;
     private boolean previewReady;
+    private boolean committed;
     private String message = "";
 
     static boolean canTransition(State from, State to) {
@@ -95,21 +109,55 @@ final class VideoGenerationState {
         state = safe.isEmpty() ? State.IDLE : State.SOURCE_SELECTED;
         completed = total = detections = reused = 0;
         previewReady = false;
+        committed = false;
         message = "";
+        return snapshotLocked();
+    }
+
+    /** Deterministic recovery after :video_depth process recreation. */
+    synchronized Snapshot recoverFromRestart(String latestSha, boolean hasValidPack, boolean hasFailedAttempt) {
+        String safe = latestSha == null ? "" : latestSha;
+        activeJobId = ++nextJobId;
+        sourceKey = safe;
+        completed = total = detections = reused = 0;
+        if (safe.isEmpty()) {
+            state = State.IDLE;
+            previewReady = false;
+            committed = false;
+            message = "";
+        } else if (hasValidPack) {
+            state = State.APPLIED;
+            previewReady = true;
+            committed = true;
+            message = "recovered_ready";
+        } else if (hasFailedAttempt) {
+            state = State.FAILED;
+            previewReady = false;
+            committed = true;
+            message = "recovered_failed";
+        } else {
+            state = State.IDLE;
+            previewReady = false;
+            committed = true;
+            message = "recovered_waiting";
+        }
         return snapshotLocked();
     }
 
     synchronized boolean transition(long jobId, State target, String detail) {
         if (jobId != activeJobId) return false;
-        if (!canTransition(state, target)) return false;
-        state = target;
+        // If this job was already confirmed by the user, READY auto-promotes straight to APPLIED.
+        State effective = (target == State.READY && committed) ? State.APPLIED : target;
+        if (!canTransition(state, effective)) return false;
+        state = effective;
         if (detail != null) message = detail;
-        if (target == State.PARTIALLY_READY || target == State.READY || target == State.APPLIED) {
+        if (effective == State.PARTIALLY_READY || effective == State.READY || effective == State.APPLIED) {
             previewReady = true;
-        } else if (target == State.CANCELLED || target == State.FAILED
-                || target == State.INVALID_GEOMETRY || target == State.SUPERSEDED || target == State.IDLE) {
+        } else if (effective == State.CANCELLED || effective == State.FAILED
+                || effective == State.INVALID_GEOMETRY || effective == State.SUPERSEDED || effective == State.IDLE) {
             previewReady = false;
         }
+        if (effective == State.APPLIED) committed = true;
         return true;
     }
 
@@ -127,12 +175,39 @@ final class VideoGenerationState {
         return true;
     }
 
+    /**
+     * Records that the user has confirmed wallpaper application for this job.
+     * - If READY or PARTIALLY_READY -> transitions immediately to APPLIED.
+     * - If still validating/lookup/generating -> keeps active state with committed=true so
+     *   editor exit will NOT cancel it and READY will auto-promote to APPLIED.
+     */
+    synchronized boolean markCommitted(long jobId) {
+        if (jobId != activeJobId) return false;
+        if (state.isTerminal() || state == State.IDLE) return false;
+        committed = true;
+        if (state == State.READY || state == State.PARTIALLY_READY) {
+            state = State.APPLIED;
+            previewReady = true;
+        }
+        return true;
+    }
+
     synchronized boolean promoteApplied(long jobId) {
         if (jobId != activeJobId) return false;
+        if (state == State.APPLIED) {
+            committed = true;
+            previewReady = true;
+            return true;
+        }
         if (state != State.READY && state != State.PARTIALLY_READY) return false;
         state = State.APPLIED;
         previewReady = true;
+        committed = true;
         return true;
+    }
+
+    synchronized boolean shouldCancelOnEditorExit(long jobId) {
+        return jobId == activeJobId && state.isActive() && !committed;
     }
 
     synchronized boolean cancel(long jobId, String reason) {
@@ -140,6 +215,14 @@ final class VideoGenerationState {
         state = State.CANCELLED;
         previewReady = false;
         message = reason == null ? "cancelled" : reason;
+        return true;
+    }
+
+    synchronized boolean cancelIfUncommitted(long jobId, String reason) {
+        if (!shouldCancelOnEditorExit(jobId)) return false;
+        state = State.CANCELLED;
+        previewReady = false;
+        message = reason == null ? "editor_exit" : reason;
         return true;
     }
 
@@ -156,6 +239,7 @@ final class VideoGenerationState {
     }
 
     private Snapshot snapshotLocked() {
-        return new Snapshot(activeJobId, state, sourceKey, completed, total, detections, reused, previewReady, message);
+        return new Snapshot(activeJobId, state, sourceKey, completed, total, detections, reused,
+                previewReady, committed, message);
     }
 }
