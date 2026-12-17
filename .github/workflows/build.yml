@@ -2,7 +2,7 @@ name: OneUIDepthMask diagnostic build
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, 'feature/**']
 permissions:
   contents: read
 jobs:
@@ -40,7 +40,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Pillow install failed' }
           python tests/test_pack.py
           if ($LASTEXITCODE -ne 0) { throw 'Mask generation tests failed' }
-          javac --release 17 -d .testclasses VideoMaskTimeline.java VideoMaskPack.java VideoAutoGeometryMath.java VideoFramePolicy.java VideoWakePolicy.java tests/VideoWakePolicyTest.java tests/VideoFramePolicyTest.java tests/TimelineTest.java tests/MaskPackTest.java tests/VideoAutoGeometryTest.java
+          javac --release 17 -d .testclasses VideoMaskTimeline.java VideoMaskPack.java VideoAutoGeometryMath.java VideoFramePolicy.java VideoWakePolicy.java VideoGenerationState.java tests/VideoWakePolicyTest.java tests/VideoFramePolicyTest.java tests/TimelineTest.java tests/MaskPackTest.java tests/VideoAutoGeometryTest.java tests/VideoGenerationStateTest.java tests/MaskPackCompatTest.java
           if ($LASTEXITCODE -ne 0) { throw 'JVM compilation failed' }
           java -cp .testclasses dev.denver.dressroomadvanced.TimelineTest
           if ($LASTEXITCODE -ne 0) { throw 'Timeline test failed' }
@@ -50,6 +50,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Frame policy test failed' }
           java -cp .testclasses dev.denver.dressroomadvanced.VideoWakePolicyTest
           if ($LASTEXITCODE -ne 0) { throw 'Wake policy test failed' }
+          java -cp .testclasses dev.denver.dressroomadvanced.VideoGenerationStateTest
+          if ($LASTEXITCODE -ne 0) { throw 'Generation state machine test failed' }
+          java -cp .testclasses dev.denver.dressroomadvanced.MaskPackCompatTest
+          if ($LASTEXITCODE -ne 0) { throw 'Mask pack compat test failed' }
       - name: Apply pinned source patch
         shell: pwsh
         run: |
