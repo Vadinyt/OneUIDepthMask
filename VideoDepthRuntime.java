@@ -27,7 +27,11 @@ final class VideoDepthRuntime {
         Thread t=new Thread(r,"OneUI-warm-identity");t.setDaemon(true);return t;
     });
     private static Context context;
-    private static boolean initialized, loading, enabled, inFlight;
+    private static volatile boolean initialized, loading, enabled;
+    private static boolean inFlight, listenersRegistered;
+    private static BroadcastReceiver lifecycleReceiver;
+    private static android.hardware.display.DisplayManager.DisplayListener displayListener;
+    private static android.database.ContentObserver modeObserver;
     private static long generation;
     private static long confirmedAt, retryUntil, wakeAt, wakeProbeUntil;
     private static long scheduledAt=Long.MAX_VALUE;
@@ -370,7 +374,8 @@ final class VideoDepthRuntime {
     private static boolean identityValid;
     private static int preparedId = -1;
     private static DepthEffects.PreparedVideo prepared;
-    private static volatile boolean staticPack, autoPackLoaded;
+    private static boolean staticPack;
+    private record SelectionResult(DepthEffects.PreparedVideo frame, boolean isStatic, boolean automatic) {}
     private static final VideoAutoClient AUTO = new VideoAutoClient();
     private static final Runnable TICK = () -> {
         scheduledAt=Long.MAX_VALUE;
@@ -399,6 +404,7 @@ final class VideoDepthRuntime {
         }
     }
     private VideoDepthRuntime() {}
+    static boolean isReady() { return enabled && initialized; }
     static boolean renderEnabled() { return enabled || loading; }
     private static void status(String message) {
         if (!message.equals(lastStatus)) { lastStatus = message; Log.i(TAG, message); }
@@ -548,10 +554,11 @@ final class VideoDepthRuntime {
             MAIN.post(() -> {
                 loading=false; initialized=true;
                 try {
+                    if (listenersRegistered) { enabled = true; poke(0); return; }
                     IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_ON);
                     filter.addAction(Intent.ACTION_SCREEN_OFF); filter.addAction(Intent.ACTION_USER_PRESENT);
                     filter.addAction(Intent.ACTION_WALLPAPER_CHANGED);
-                    context.registerReceiver(new BroadcastReceiver() {
+                    lifecycleReceiver = new BroadcastReceiver() {
                         @Override public void onReceive(Context c,Intent intent) {
                             String action=intent.getAction();
                             if(Intent.ACTION_WALLPAPER_CHANGED.equals(action)){
@@ -568,11 +575,13 @@ final class VideoDepthRuntime {
                                 }
                             }
                         }
-                    },filter,Context.RECEIVER_NOT_EXPORTED);
+                    };
+                    context.registerReceiver(lifecycleReceiver,filter,Context.RECEIVER_NOT_EXPORTED);
+                    listenersRegistered=true;
                     enabled=true;
                     try {
                         android.hardware.display.DisplayManager dm=context.getSystemService(android.hardware.display.DisplayManager.class);
-                        if(dm!=null)dm.registerDisplayListener(new android.hardware.display.DisplayManager.DisplayListener(){
+                        displayListener=new android.hardware.display.DisplayManager.DisplayListener(){
                             @Override public void onDisplayAdded(int id){}
                             @Override public void onDisplayRemoved(int id){if(id==Display.DEFAULT_DISPLAY)stop();}
                             @Override public void onDisplayChanged(int id){
@@ -582,18 +591,19 @@ final class VideoDepthRuntime {
                                     cancelExit();discardStartup();dropWarm();clear();
                                 }
                             }
-                        },MAIN);
+                        };
+                        if(dm!=null)dm.registerDisplayListener(displayListener,MAIN);
                     }catch(RuntimeException error){Log.i(TAG,"VIDEO_TRANSITION_DISPLAY_LISTENER_UNAVAILABLE");}
                     try {
-                        context.getContentResolver().registerContentObserver(VideoDepthBroker.URI,false,
-                            new android.database.ContentObserver(MAIN) {
+                        modeObserver=new android.database.ContentObserver(MAIN) {
                                 @Override public void onChange(boolean selfChange) {
                                     // Mode changes or broker notifications invalidate provisional state.
                                     generation++;forgetWarm();discardStartup();clear();prewarmAttempted=false;
                                     IO.execute(AUTO::invalidateMode);
                                     poke(0);
                                 }
-                            });
+                            };
+                        context.getContentResolver().registerContentObserver(VideoDepthBroker.URI,false,modeObserver);
                         modeObserverReady=true;
                     } catch (RuntimeException error) { Log.i(TAG,"VIDEO_AUTO_OBSERVER_UNAVAILABLE"); }
                     poke(0);
@@ -784,30 +794,31 @@ final class VideoDepthRuntime {
             }
             IO.execute(() -> {
                 long started=SystemClock.elapsedRealtime();
-                DepthEffects.PreparedVideo result=null;
-                try {result=select(sample);} catch(Exception | LinkageError e) { workerStatus("VIDEO_SELECT_ERROR " + e.getClass().getSimpleName()); }
-                DepthEffects.PreparedVideo frame=result;
+                SelectionResult sel=null;
+                try {sel=select(sample);} catch(Exception | LinkageError e) { workerStatus("VIDEO_SELECT_ERROR " + e.getClass().getSimpleName()); }
+                final SelectionResult result=sel==null?new SelectionResult(null,false,false):sel;
+                final DepthEffects.PreparedVideo frame=result.frame();
+                final boolean isStatic=result.isStatic();
+                final boolean isAuto=result.automatic();
                 long workerMs=SystemClock.elapsedRealtime()-started;
                 MAIN.post(() -> {
+                    if(token==generation)staticPack=isStatic;
                     if(token==generation&&frame!=null&&!prepareReported&&wakeAt>0){
                         prepareReported=true;
                         Log.i(TAG,"VIDEO_WAKE_MASK_PREPARED elapsedMs="+(SystemClock.elapsedRealtime()-wakeAt)
                                 +" workerMs="+workerMs);
                     }
                     // A slow cache load must not display an outdated temporal mask.
-                    boolean fresh=VideoWakePolicy.fresh(sample.sampledAtMs(),SystemClock.elapsedRealtime(),staticPack);
+                    boolean fresh=VideoWakePolicy.fresh(sample.sampledAtMs(),SystemClock.elapsedRealtime(),isStatic);
                     if(token==generation&&!fresh&&!staleReported&&wakeAt>0) {
                         staleReported=true;
                         Log.i(TAG,"VIDEO_WAKE_STALE_SAMPLE ageMs="+(SystemClock.elapsedRealtime()-sample.sampledAtMs())
                                 +" workerMs="+workerMs);
                     }
-                    // When a preparation finished but its sample aged out,
-                    // request a fresh position immediately. The prepared cache
-                    // remains valid, but the old position must not be drawn.
-                    long delay=frame==null ? retryDelay(autoPackLoaded?100:500)
-                            : !fresh ? 0 : (staticPack?250:80);
-                    done(token,fresh?frame:null,delay,sample.sampledAtMs(),autoPackLoaded);
-                    if(token==generation&&fresh&&frame!=null&&applied&&autoPackLoaded)
+                    long delay=frame==null ? retryDelay(isAuto?100:500)
+                            : !fresh ? 0 : (isStatic?250:80);
+                    done(token,fresh?frame:null,delay,sample.sampledAtMs(),isAuto);
+                    if(token==generation&&fresh&&frame!=null&&applied&&isAuto)
                         primeWarm(sample);
                 });
             });
@@ -859,20 +870,18 @@ final class VideoDepthRuntime {
         }
         schedule(VideoWakePolicy.afterReadyPulse(delay,pulse,applied));
     }
-    private static DepthEffects.PreparedVideo select(VideoPlaybackBridge.Sample sample) throws Exception {
-        autoPackLoaded=false;
+    private static SelectionResult select(VideoPlaybackBridge.Sample sample) throws Exception {
         int mode=AUTO.mode(context);
-        if(mode==2){workerStatus("VIDEO_AUTO_DISABLED");return null;}
+        if(mode==2){workerStatus("VIDEO_AUTO_DISABLED");return new SelectionResult(null,false,false);}
         // Preserve the already validated manual pack for its exact source.
         if(pack!=null&&config!=null) {
-            staticPack=pack.unique==1;
+            boolean legacyStatic=pack.unique==1;
             DepthEffects.PreparedVideo legacy=selectLegacy(sample);
-            if(legacy!=null)return legacy;
+            if(legacy!=null)return new SelectionResult(legacy,legacyStatic,false);
         }
-        if(mode!=1)return null;
+        if(mode!=1)return new SelectionResult(null,false,false);
         DepthEffects.PreparedVideo auto=AUTO.select(context,sample,displayWidth(),displayHeight());
-        staticPack=AUTO.isStatic();autoPackLoaded=AUTO.hasPack();
-        return auto;
+        return new SelectionResult(auto,AUTO.isStatic(),AUTO.hasPack());
     }
     private static DepthEffects.PreparedVideo selectLegacy(VideoPlaybackBridge.Sample sample) throws Exception {
         if(sample.videoWidth()!=pack.width || sample.videoHeight()!=pack.height || !config.surface.equals(sample.visibleSurface())) {
