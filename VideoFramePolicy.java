@@ -13,6 +13,10 @@ final class VideoFramePolicy {
     static final long MAX_REUSE_AGE_US = 750_000L;     // Refresh mask at least every 750 ms even when static.
     static final int MAX_SAMPLES = 121;                // Bounded budget per clip.
     static final int SCENE_CHANGE_SCORE = 28;          // Mean max-channel delta threshold for hard cuts/pans.
+    static final int ADAPTIVE_MEAN_DELTA = 4;          // Tolerates mild compression grain/flicker globally.
+    static final int ADAPTIVE_PIXEL_THRESHOLD = 16;    // Per-pixel delta considered visibly changed.
+    static final int ADAPTIVE_CHANGED_DENOM = 50;      // Max 2% of pixels visibly changed.
+    static final int ADAPTIVE_MAX_BLOCK_DELTA = 24;    // 4x4 spatial block cap prevents localized ghosting.
 
     private VideoFramePolicy() {}
 
@@ -80,6 +84,46 @@ final class VideoFramePolicy {
         return (int) (sum / now.length);
     }
 
+    /**
+     * Computes maximum mean delta across a 4x4 spatial block grid for a square thumbnail
+     * (e.g., 64x64 = 4096 pixels). Detects localized rapid motion even when global mean is low.
+     */
+    static int maxBlockMotionScore(int[] reference, int[] now) {
+        if (reference == null || now == null || reference.length != now.length || now.length == 0) {
+            return 255;
+        }
+        int side = (int) Math.round(Math.sqrt(now.length));
+        if (side * side != now.length || side < 4) {
+            return motionScore(reference, now);
+        }
+        int blockSize = side / 4;
+        long[] blockSum = new long[16];
+        int[] blockCount = new int[16];
+        for (int y = 0; y < side; y++) {
+            int by = Math.min(3, y / blockSize);
+            int row = y * side;
+            for (int x = 0; x < side; x++) {
+                int bx = Math.min(3, x / blockSize);
+                int idx = row + x;
+                int a = reference[idx], b = now[idx];
+                int r = Math.abs((a >> 16 & 255) - (b >> 16 & 255));
+                int g = Math.abs((a >> 8 & 255) - (b >> 8 & 255));
+                int blue = Math.abs((a & 255) - (b & 255));
+                int bi = by * 4 + bx;
+                blockSum[bi] += Math.max(r, Math.max(g, blue));
+                blockCount[bi]++;
+            }
+        }
+        int maxMean = 0;
+        for (int i = 0; i < 16; i++) {
+            if (blockCount[i] > 0) {
+                int mean = (int) (blockSum[i] / blockCount[i]);
+                if (mean > maxMean) maxMean = mean;
+            }
+        }
+        return maxMean;
+    }
+
     static boolean isSceneChange(int[] reference, int[] now) {
         return motionScore(reference, now) >= SCENE_CHANGE_SCORE;
     }
@@ -92,7 +136,7 @@ final class VideoFramePolicy {
         return Math.min(MAX_REUSE_AGE_US, base * 3L);
     }
 
-    // Compare the entire thumbnail with the last actual detector input.
+    // Legacy strict check retained for existing VideoFramePolicyTest compatibility.
     // Re-run inference at least every 750 ms even on nearly static clips.
     static boolean reuse(int[] reference, int[] now, long ageUs) {
         if (reference == null || now == null || reference.length != now.length
@@ -109,5 +153,29 @@ final class VideoFramePolicy {
             if (d > 12) changed++;
         }
         return sum <= 2L * now.length && changed * 200L <= now.length;
+    }
+
+    /**
+     * v0.5.7 dual-gate motion-adaptive mask reuse:
+     * Tolerates mild global compression noise while rejecting localized fast motion
+     * via a 4x4 spatial block cap so subject boundaries never ghost.
+     */
+    static boolean reuseAdaptive(int[] reference, int[] now, long ageUs) {
+        if (reference == null || now == null || reference.length != now.length
+                || now.length == 0 || ageUs <= 0 || ageUs >= MAX_REUSE_AGE_US) return false;
+        long sum = 0;
+        int changed = 0;
+        for (int i = 0; i < now.length; i++) {
+            int a = reference[i], b = now[i];
+            int r = Math.abs((a >> 16 & 255) - (b >> 16 & 255));
+            int g = Math.abs((a >> 8 & 255) - (b >> 8 & 255));
+            int blue = Math.abs((a & 255) - (b & 255));
+            int d = Math.max(r, Math.max(g, blue));
+            sum += d;
+            if (d > ADAPTIVE_PIXEL_THRESHOLD) changed++;
+        }
+        if (sum > (long) ADAPTIVE_MEAN_DELTA * now.length) return false;
+        if (changed * (long) ADAPTIVE_CHANGED_DENOM > now.length) return false;
+        return maxBlockMotionScore(reference, now) <= ADAPTIVE_MAX_BLOCK_DELTA;
     }
 }

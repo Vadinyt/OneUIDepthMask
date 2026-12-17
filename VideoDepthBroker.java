@@ -791,12 +791,23 @@ public final class VideoDepthBroker extends ContentProvider {
             long bytes = 0;
             int valid = 0, frameIndex = 0;
 
+            final long benchStartNs = System.nanoTime();
+            long benchDecodeNs = 0L, benchMotionNs = 0L, benchDetectNs = 0L, benchEncodeNs = 0L, benchZipNs = 0L;
+            long benchFirstPreviewMs = -1L;
+            final Bitmap thumbBitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888);
+            final Canvas thumbCanvas = new Canvas(thumbBitmap);
+            final Rect thumbDst = new Rect(0, 0, 64, 64);
+            final Paint thumbPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+
             try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(out))) {
+                // PNG payloads are already zlib-compressed; avoid wasted CPU double-deflation.
+                zip.setLevel(java.util.zip.Deflater.NO_COMPRESSION);
                 for (long pts : selected) {
                     if (isCancelled(token)) throw new InterruptedException("Cancelled during segmentation");
                     throttleIfHot();
                     Bitmap frame = null, input = null, mask = null, encodedMask = null;
                     try {
+                        long tDec0 = System.nanoTime();
                         frame = reader.getScaledFrameAtTime(pts, MediaMetadataRetriever.OPTION_CLOSEST, iw, ih);
                         if (frame == null || frame.getWidth() != iw || frame.getHeight() != ih) {
                             if (frame != null) frame.recycle();
@@ -811,15 +822,18 @@ public final class VideoDepthBroker extends ContentProvider {
                             input = old.copy(Bitmap.Config.ARGB_8888, false);
                             if (old != frame) old.recycle();
                         }
+                        benchDecodeNs += System.nanoTime() - tDec0;
                         if (input == null) throw new IOException("Decoder bitmap unavailable");
 
-                        thumbnail(input, thumbBuffer);
+                        long tMot0 = System.nanoTime();
+                        thumbnailInto(input, thumbBitmap, thumbCanvas, thumbDst, thumbPaint, thumbBuffer);
                         int score = reference == null ? 255 : VideoFramePolicy.motionScore(reference, thumbBuffer);
                         boolean sceneChange = reference != null && VideoFramePolicy.isSceneChange(reference, thumbBuffer);
                         long ageUs = pts - referencePts;
                         boolean withinAdaptiveWindow = referenceUseful && referenceIndex >= 0
                                 && !sceneChange && ageUs > 0 && ageUs < recommendedIntervalUs
-                                && VideoFramePolicy.reuse(reference, thumbBuffer, ageUs);
+                                && VideoFramePolicy.reuseAdaptive(reference, thumbBuffer, ageUs);
+                        benchMotionNs += System.nanoTime() - tMot0;
 
                         if (withinAdaptiveWindow) {
                             timeline.append(pts).append('\t').append(referenceIndex).append('\n');
@@ -841,7 +855,9 @@ public final class VideoDepthBroker extends ContentProvider {
                         recommendedIntervalUs = VideoFramePolicy.nextIntervalUs(score, VideoFramePolicy.BASE_INTERVAL_US);
 
                         localDetections++;
+                        long tDet0 = System.nanoTime();
                         mask = MaskAlpha.detect(detector, input, "video frame");
+                        benchDetectNs += System.nanoTime() - tDet0;
                         boolean useful = mask != null && !MaskAlpha.bounds(mask).isEmpty();
                         if (useful && mask.getWidth() == iw && mask.getHeight() == ih && mask.hasAlpha()) {
                             encodedMask = mask;
@@ -870,7 +886,9 @@ public final class VideoDepthBroker extends ContentProvider {
                             }
                         }
 
+                        long tEnc0 = System.nanoTime();
                         byte[] png = MaskAlpha.encode(encodedMask);
+                        benchEncodeNs += System.nanoTime() - tEnc0;
                         if (png.length < 33 || png.length > VideoMaskPack.MAX_PNG || png[25] != 6)
                             throw new IOException("Invalid alpha PNG");
                         String digest = DepthStorage.hash(png);
@@ -881,7 +899,9 @@ public final class VideoDepthBroker extends ContentProvider {
                             seen.put(digest, index);
                             bytes += png.length;
                             if (bytes > MAX_PACK) throw new IOException("Mask budget exceeded");
+                            long tZip0 = System.nanoTime();
                             entry(zip, "masks/" + index + ".png", png);
+                            benchZipNs += System.nanoTime() - tZip0;
                         }
                         timeline.append(pts).append('\t').append(index).append('\n');
 
@@ -907,6 +927,9 @@ public final class VideoDepthBroker extends ContentProvider {
                             }
                             if (previewTemp.renameTo(previewFile)) {
                                 firstPreviewWritten = true;
+                                if (benchFirstPreviewMs < 0L) {
+                                    benchFirstPreviewMs = (System.nanoTime() - benchStartNs) / 1_000_000L;
+                                }
                                 getContext().getContentResolver().notifyChange(URI, null);
                             }
                         }
@@ -934,6 +957,21 @@ public final class VideoDepthBroker extends ContentProvider {
                         + "\ncount=" + selected.size() + "\nunique=" + seen.size() + "\n";
                 entry(zip, "manifest.properties", manifest.getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 entry(zip, "timeline.tsv", timeline.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                long benchTotalMs = (System.nanoTime() - benchStartNs) / 1_000_000L;
+                Log.i(TAG, "VIDEO_GEN_BENCH sha=" + sha.substring(0, Math.min(8, sha.length()))
+                        + " totalMs=" + benchTotalMs
+                        + " decodeMs=" + (benchDecodeNs / 1_000_000L)
+                        + " motionMs=" + (benchMotionNs / 1_000_000L)
+                        + " detectMs=" + (benchDetectNs / 1_000_000L)
+                        + " encodeMs=" + (benchEncodeNs / 1_000_000L)
+                        + " zipMs=" + (benchZipNs / 1_000_000L)
+                        + " firstPreviewMs=" + benchFirstPreviewMs
+                        + " frames=" + selected.size()
+                        + " detections=" + localDetections
+                        + " reused=" + localReused
+                        + " unique=" + seen.size());
+            } finally {
+                thumbBitmap.recycle();
             }
         } finally {
             extractor.release();
@@ -941,13 +979,9 @@ public final class VideoDepthBroker extends ContentProvider {
         }
     }
 
-    private static void thumbnail(Bitmap input, int[] dest) {
-        Bitmap small = Bitmap.createScaledBitmap(input, 64, 64, true);
-        try {
-            small.getPixels(dest, 0, 64, 0, 0, 64, 64);
-        } finally {
-            if (small != input) small.recycle();
-        }
+    private static void thumbnailInto(Bitmap input, Bitmap small, Canvas canvas, Rect dst, Paint paint, int[] dest) {
+        canvas.drawBitmap(input, null, dst, paint);
+        small.getPixels(dest, 0, 64, 0, 0, 64, 64);
     }
 
     private static void entry(ZipOutputStream z, String name, byte[] content) throws IOException {
