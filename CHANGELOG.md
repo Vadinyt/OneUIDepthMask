@@ -2,7 +2,16 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
-## 0.5.0 — development build
+## 0.5.0 — performance, stability & lifecycle overhaul (build 2012)
+
+- **BUG-001 (SystemUI/Keyguard):** Gate `VideoPlaybackBridge.install` strictly on main `com.android.systemui` process; guard `KeyguardLifecycleHandler.handleMessage` with `VideoDepthRuntime.isReady()` and run `chain.proceed()` first on wake/off/finish events.
+- **BUG-002 (Editor transitions):** Add `VideoDepthEditorController` to eliminate all synchronous cross-process `ContentResolver.call()` IPC from Dressroom's UI thread.
+- **BUG-003 (Depth speed):** Single-pass stream copy with inline SHA-256, schema-2 inference-resolution PNG encoding (backward compatible with schema 1), bulk `getPixels()` coverage scan, reusable thumbnail/row buffers, and elimination of redundant bitmap scaling.
+- **BUG-004 (Workflow):** Add `submitEditor`, source-keyed `progress`, `previewFrame`, `cancel`, and `promote` broker APIs with progressive preview rendering in `VideoDepthProgressRow` and atomic promotion on native Apply.
+- **BUG-005 (Frame pacing):** In `DepthEffects.applyVideo`, invoke `DepthViewMotion.watch` and `refreshNativeBlur` only on initial video install (not every 80 ms frame swap); reuse `ThreadLocal<Matrix>` / `ThreadLocal<RectF>` scratch objects for video transforms.
+- **BUG-006 (Lifecycle/concurrency):** Add deterministic `VideoGenerationState` machine, immutable `SelectionResult` fixing the `staticPack`/`autoPackLoaded` cross-thread race, idempotent listener registration, cooperative `Future.cancel(true)` on source replacement, corrupt ZIP auto-recovery, and thermal throttling.
+
+## 0.5.0 — development build (build 2011)
 
 - Retain one recently submitted, source-guarded automatic matte through short sample gaps.
 - Restore an eligible last matte at the verified native sleep start, bounded by its original sample age.
