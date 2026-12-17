@@ -232,9 +232,7 @@ def patch_runtime(s):
         '                                android.util.Log.i(\n'
         '                                        DressroomModule.TAG,\n'
         '                                        "Deferred provider installation starting");\n'
-        '                                if (StartupProfiler.isHookGroupDisabled("disable_all_hooks") || StartupProfiler.isHookGroupDisabled("disable_clock_hooks")) {\n'
-        '                                    return;\n'
-        '                                }\n'
+        '                                if (!StartupProfiler.isHookGroupDisabled("disable_all_hooks") && !StartupProfiler.isHookGroupDisabled("disable_clock_hooks")) {\n'
         '                                DexSignatures.cachedRun(() -> {\n'
         '                                    try (StartupProfiler.Span _s = StartupProfiler.beginGroup("deferred_provider")) {\n'
         '                                        installProvider(\n'
@@ -245,7 +243,8 @@ def patch_runtime(s):
         '                                    } catch (Exception | LinkageError inner) {\n'
         '                                        throw new RuntimeException(inner);\n'
         '                                    }\n'
-        '                                });'
+        '                                });\n'
+        '                                }'
     )
     if s.count(old_def) == 1:
         s=replace_once(s,old_def,new_def)
