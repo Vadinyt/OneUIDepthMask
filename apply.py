@@ -7,7 +7,7 @@ import argparse, subprocess
 
 EXPECTED='7580179633fb6942f689547d3805fd9241424b08'
 BASE='app/src/main/java/dev/denver/dressroomadvanced'
-NEW=('VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java')
+NEW=('VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java')
 
 def replace_once(text,old,new):
     if text.count(old)!=1: raise ValueError(f'Unexpected upstream anchor: {old[:100]!r} ({text.count(old)})')
@@ -19,6 +19,10 @@ def patch_module(s):
         if ("com.android.systemui".equals(param.getPackageName())
                 && "com.android.systemui".equals(processName)) {
             VideoPlaybackBridge.install(this, param.getClassLoader());
+        }
+        if ("com.samsung.android.app.dressroom".equals(param.getPackageName())
+                && "com.samsung.android.app.dressroom".equals(processName)) {
+            EditorVideoDepthBridge.install(this, param.getClassLoader());
         }''')
     # Observe uncommitted video source key in Dressroom without affecting image depth behavior.
     s=replace_once(
@@ -108,6 +112,34 @@ def patch_depth(s):
         }
     }
 
+    /** Apply a progressive temporal mask inside the Dressroom lock screen preview editor,
+     * mapped strictly to the observed LockVideoTextureView surface bounds (never full-screen). */
+    static void applyVideoEditor(View view, PreparedVideo prepared, RectF surfaceScreenRect) {
+        if (view == null || prepared == null || surfaceScreenRect == null || surfaceScreenRect.isEmpty()) return;
+        Entry previous = videoEntries.get(view);
+        boolean boundsChanged = previous == null || !previous.alphaBounds.equals(prepared.bounds());
+        boolean rectChanged = previous == null || previous.editorSurfaceBounds == null
+                || !previous.editorSurfaceBounds.equals(surfaceScreenRect);
+        if (previous != null && previous.mask == prepared.mask() && !rectChanged) return;
+        boolean firstInstall = previous == null;
+        boolean majorShift = previous != null && (
+                Math.abs(previous.alphaBounds.left - prepared.bounds().left) > 24
+                || Math.abs(previous.alphaBounds.top - prepared.bounds().top) > 24
+                || Math.abs(previous.alphaBounds.right - prepared.bounds().right) > 24
+                || Math.abs(previous.alphaBounds.bottom - prepared.bounds().bottom) > 24);
+        videoEntries.put(view, new Entry(prepared, new RectF(surfaceScreenRect)));
+        if (firstInstall) {
+            DepthViewMotion.watch(view, true);
+        }
+        view.invalidate();
+        long now = android.os.SystemClock.elapsedRealtime();
+        Long last = videoBlurTimestamps.get(view);
+        if (firstInstall || majorShift || ((boundsChanged || rectChanged) && (last == null || now - last >= VIDEO_BLUR_MIN_INTERVAL_MS))) {
+            videoBlurTimestamps.put(view, now);
+            refreshNativeBlur(view);
+        }
+    }
+
     static boolean hasVideo(View view) { return videoEntries.containsKey(view); }
 
     static void clearVideo(View view) {
@@ -138,22 +170,35 @@ def patch_depth(s):
     section=section.replace('Entry entry = entries.get(view);','Entry entry = renderEntry(view);')
     s=s[:start]+section+s[end:]
     s=replace_once(s,'    private static Entry inheritedSubject(View view) {\n        for (View current = view; current != null; ) {\n            Entry entry = entries.get(current);','    private static Entry inheritedSubject(View view) {\n        for (View current = view; current != null; ) {\n            Entry entry = renderEntry(current);')
-    s=replace_once(s,'return mediaSuspended(view)\n                || entry.runtimeMotion', 'return mediaSuspended(view)\n                || (entry.video && !VideoDepthRuntime.drawable(view))\n                || entry.runtimeMotion')
+    s=replace_once(s,'return mediaSuspended(view)\n                || entry.runtimeMotion', 'return mediaSuspended(view)\n                || (entry.video && entry.editorSurfaceBounds == null && !VideoDepthRuntime.drawable(view))\n                || entry.runtimeMotion')
     s=replace_once(s,'        float width = screenWidth * entry.previewScale;', '''        if (entry.video) {
-            screenWidth = VideoDepthRuntime.displayWidth();
-            screenHeight = VideoDepthRuntime.displayHeight();
-            if (screenWidth <= 0 || screenHeight <= 0) return null;
             Matrix exact = VIDEO_EXACT_MATRIX.get();
             RectF srcRect = VIDEO_SRC_RECT.get();
             RectF dstRect = VIDEO_DST_RECT.get();
             srcRect.set(0, 0, entry.mask.getWidth(), entry.mask.getHeight());
+            if (entry.editorSurfaceBounds != null && !entry.editorSurfaceBounds.isEmpty()) {
+                dstRect.set(
+                        entry.editorSurfaceBounds.left - hostX,
+                        entry.editorSurfaceBounds.top - hostY,
+                        entry.editorSurfaceBounds.right - hostX,
+                        entry.editorSurfaceBounds.bottom - hostY);
+                exact.setRectToRect(srcRect, dstRect, Matrix.ScaleToFit.FILL);
+                return exact;
+            }
+            screenWidth = VideoDepthRuntime.displayWidth();
+            screenHeight = VideoDepthRuntime.displayHeight();
+            if (screenWidth <= 0 || screenHeight <= 0) return null;
             dstRect.set(-hostX, -hostY, screenWidth - hostX, screenHeight - hostY);
             exact.setRectToRect(srcRect, dstRect, Matrix.ScaleToFit.FILL);
             return exact;
         }
         float width = screenWidth * entry.previewScale;''')
-    s=replace_once(s,'        boolean runtimeMotion;\n', '        boolean runtimeMotion;\n        boolean video;\n')
+    s=replace_once(s,'        boolean runtimeMotion;\n', '        boolean runtimeMotion;\n        boolean video;\n        RectF editorSurfaceBounds;\n')
     s=replace_once(s,'        Entry(byte[] png, Bitmap mask) {', '''        Entry(PreparedVideo prepared) {
+            this(prepared, null);
+        }
+
+        Entry(PreparedVideo prepared, RectF editorSurfaceBounds) {
             png = new byte[0];
             mask = prepared.mask();
             alphaBounds = prepared.bounds();
@@ -162,6 +207,7 @@ def patch_depth(s):
             enabled = true;
             wholeDraw = true;
             video = true;
+            this.editorSurfaceBounds = editorSurfaceBounds;
         }
 
         Entry(byte[] png, Bitmap mask) {''')
