@@ -33,4 +33,5 @@ final class VideoMaskTimeline {
     }
     int count() { return pts.length; }
     long timestampUs(int index) { return pts[index]; }
+    long[] timestamps() { return pts.clone(); }
 }
