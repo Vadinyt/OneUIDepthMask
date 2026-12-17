@@ -106,6 +106,7 @@ final class VideoDepthProgressRow implements View.OnAttachStateChangeListener, R
                 pending = false;
                 String status = result == null ? "unavailable" : result.getString("status", "idle");
                 String sourceKey = result == null ? "" : result.getString("sourceKey", "");
+                String reason = result == null ? "" : result.getString("reason", "");
                 int done = result == null ? 0 : result.getInt("completed");
                 int total = result == null ? 0 : result.getInt("total");
                 boolean previewReady = result != null && result.getBoolean("previewReady");
@@ -129,7 +130,7 @@ final class VideoDepthProgressRow implements View.OnAttachStateChangeListener, R
                     case "validating", "cache_lookup" -> committed ? "Applied · checking depth cache…" : "Checking video depth cache…";
                     case "ready" -> "Depth mask ready · confirm once to apply";
                     case "applied" -> "Depth mask applied";
-                    case "failed", "invalid_geometry" -> "Detection failed. Tap Retry.";
+                    case "failed", "invalid_geometry" -> VideoSourceCopy.userMessageForReason(reason);
                     case "cancelled" -> "Video depth generation cancelled";
                     case "disabled" -> "Video depth disabled";
                     case "manual" -> "Manual mask mode";
