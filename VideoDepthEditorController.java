@@ -40,6 +40,7 @@ final class VideoDepthEditorController {
     private static volatile String activeSourceSha = "";
     private static volatile String submittedSourceSha = "";
     private static volatile String committedSourceSha = "";
+    private static volatile String failedSourceSha = "";
     private static volatile WeakReference<Context> lastAppContext = new WeakReference<>(null);
 
     private VideoDepthEditorController() {}
@@ -60,12 +61,13 @@ final class VideoDepthEditorController {
             activeSourceKey = safe;
             activeSourceSha = "";
             submittedSourceSha = "";
+            failedSourceSha = "";
         }
         final long gen = SOURCE_GEN.incrementAndGet();
         if (safe.isEmpty() || context == null) return;
         final Context app = appContext(context);
         lastAppContext = new WeakReference<>(app);
-        submitEditorVideoAsync(app, safe, gen);
+        submitEditorVideoAsync(app, safe, gen, false);
     }
 
     private static Context appContext(Context context) {
@@ -79,7 +81,7 @@ final class VideoDepthEditorController {
                 || "validating".equals(status) || "cache_lookup".equals(status);
     }
 
-    private static void submitEditorVideoAsync(Context app, String rawKey, long gen) {
+    private static void submitEditorVideoAsync(Context app, String rawKey, long gen, boolean manualRetry) {
         IO.execute(() -> {
             if (gen != SOURCE_GEN.get()) return;
             try {
@@ -90,14 +92,15 @@ final class VideoDepthEditorController {
                 }
                 if (currentMode != 1 || gen != SOURCE_GEN.get()) return;
 
+                // 1) Hash using an independent descriptor rewound to offset 0 when seekable.
                 String sha;
-                try (ParcelFileDescriptor fd = openVideoFd(app, rawKey)) {
-                    if (fd == null) return;
-                    long statSize = fd.getStatSize();
+                try (ParcelFileDescriptor hashFd = openVideoFd(app, rawKey)) {
+                    if (hashFd == null) return;
+                    long statSize = hashFd.getStatSize();
                     if (statSize > VideoDepthBroker.LIMIT) return;
-
+                    rewindIfSeekable(hashFd);
                     MessageDigest md = MessageDigest.getInstance("SHA-256");
-                    try (InputStream in = new FileInputStream(fd.getFileDescriptor())) {
+                    try (InputStream in = new FileInputStream(hashFd.getFileDescriptor())) {
                         byte[] buf = new byte[65536];
                         long total = 0;
                         int n;
@@ -113,18 +116,24 @@ final class VideoDepthEditorController {
                 }
 
                 if (gen != SOURCE_GEN.get()) return;
-                if (sha.equals(submittedSourceSha)) return;
+                if (!manualRetry && sha.equals(failedSourceSha)) {
+                    Log.i(TAG, "VIDEO_RETRY_SUPPRESSED sha=" + sha.substring(0, 8) + " reason=editor_failed_cache");
+                    return;
+                }
+                if (!manualRetry && sha.equals(submittedSourceSha)) return;
                 activeSourceSha = sha;
 
+                // 2) Extract geometry from its OWN independent descriptor (never reuse with submitEditor!).
                 int w = 0, h = 0;
-                try (ParcelFileDescriptor submitFd = openVideoFd(app, rawKey)) {
-                    if (submitFd == null) {
+                try (ParcelFileDescriptor metaFd = openVideoFd(app, rawKey)) {
+                    if (metaFd == null) {
                         activeSourceSha = "";
                         return;
                     }
+                    rewindIfSeekable(metaFd);
                     MediaMetadataRetriever mmr = new MediaMetadataRetriever();
                     try {
-                        mmr.setDataSource(submitFd.getFileDescriptor());
+                        mmr.setDataSource(metaFd.getFileDescriptor());
                         String ws = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
                         String hs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
                         if (ws != null && hs != null) {
@@ -134,20 +143,35 @@ final class VideoDepthEditorController {
                     } finally {
                         mmr.release();
                     }
-                    if (gen != SOURCE_GEN.get() || w < 1 || h < 1) {
+                }
+                if (gen != SOURCE_GEN.get() || w < 1 || h < 1) {
+                    activeSourceSha = "";
+                    return;
+                }
+
+                // 3) Transport using a FRESH independent descriptor rewound to offset 0.
+                try (ParcelFileDescriptor submitFd = openVideoFd(app, rawKey)) {
+                    if (submitFd == null) {
                         activeSourceSha = "";
                         return;
                     }
-
+                    rewindIfSeekable(submitFd);
                     Bundle extras = new Bundle();
                     extras.putInt("width", w);
                     extras.putInt("height", h);
+                    extras.putBoolean("manualRetry", manualRetry);
                     extras.putParcelable("media", submitFd);
                     Bundle reply = app.getContentResolver().call(VideoDepthBroker.URI, "submitEditor", sha, extras);
                     String status = reply == null ? "no_reply" : reply.getString("status", "unknown");
                     if (isAcceptedStatus(status)) {
+                        failedSourceSha = "";
                         submittedSourceSha = sha;
                         EditorVideoDepthBridge.onSourceAccepted(app, sha);
+                    } else if ("failed".equals(status) || "invalid_geometry".equals(status)
+                            || "unsupported_geometry".equals(status) || "failed_retry_in_editor".equals(status)) {
+                        failedSourceSha = sha;
+                        submittedSourceSha = "";
+                        Log.i(TAG, "VIDEO_RETRY_SUPPRESSED sha=" + sha.substring(0, 8) + " status=" + status);
                     } else {
                         activeSourceSha = "";
                         submittedSourceSha = "";
@@ -160,6 +184,14 @@ final class VideoDepthEditorController {
                 Log.i(TAG, "VIDEO_EDITOR_SUBMIT_SKIPPED " + error.getClass().getSimpleName());
             }
         });
+    }
+
+    private static void rewindIfSeekable(ParcelFileDescriptor pfd) {
+        try {
+            android.system.Os.lseek(pfd.getFileDescriptor(), 0L, android.system.OsConstants.SEEK_SET);
+        } catch (android.system.ErrnoException | RuntimeException ignored) {
+            // Non-seekable stream (pipe/socket): caller reads from start directly.
+        }
     }
 
     private static ParcelFileDescriptor openVideoFd(Context app, String rawKey) {
@@ -201,7 +233,7 @@ final class VideoDepthEditorController {
                 if (mode == 1 && !activeSourceKey.isEmpty()) {
                     activeSourceSha = "";
                     submittedSourceSha = "";
-                    submitEditorVideoAsync(app, activeSourceKey, SOURCE_GEN.incrementAndGet());
+                    submitEditorVideoAsync(app, activeSourceKey, SOURCE_GEN.incrementAndGet(), false);
                 } else if (mode != 1) {
                     EditorVideoDepthBridge.clearPreview();
                 }
@@ -223,10 +255,11 @@ final class VideoDepthEditorController {
                 String targetSha = sha != null && sha.matches("[0-9a-f]{64}") ? sha : activeSourceSha;
                 app.getContentResolver().call(VideoDepthBroker.URI, "retry",
                         targetSha.matches("[0-9a-f]{64}") ? targetSha : null, null);
+                failedSourceSha = "";
                 if (!activeSourceKey.isEmpty()) {
                     activeSourceSha = "";
                     submittedSourceSha = "";
-                    submitEditorVideoAsync(app, activeSourceKey, SOURCE_GEN.incrementAndGet());
+                    submitEditorVideoAsync(app, activeSourceKey, SOURCE_GEN.incrementAndGet(), true);
                 }
                 MAIN.post(() -> { if (onDone != null) onDone.run(); });
             } catch (Throwable error) {
@@ -306,6 +339,7 @@ final class VideoDepthEditorController {
         activeSourceSha = "";
         submittedSourceSha = "";
         committedSourceSha = "";
+        failedSourceSha = "";
         EditorVideoDepthBridge.releaseSession();
         if (context != null && pendingSha.matches("[0-9a-f]{64}") && !pendingSha.equals(committedSha)) {
             cancelAsync(context, pendingSha, true);
