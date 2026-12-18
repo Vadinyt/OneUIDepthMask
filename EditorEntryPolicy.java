@@ -10,6 +10,16 @@ final class EditorEntryPolicy {
         return focused && unlocked ? Action.BEGIN : Action.WAIT;
     }
 
+    // Only the observed Samsung API 37 normal-mode timeout is eligible.
+    static long previewDeadline(long stock, int sdk, long sinceLaunch, boolean sameController) {
+        return sameController && sdk == 37 && stock == 4000L
+                && sinceLaunch >= 0 && sinceLaunch < 100 ? 7500L : stock;
+    }
+
+    static boolean needsEntry(boolean bouncer, boolean unlocked, boolean enabled) {
+        return bouncer && unlocked && enabled;
+    }
+
     static boolean plugin(String pkg, long sinceStart) {
         return "com.samsung.systemui.lockstar".equals(pkg) && sinceStart >= 0 && sinceStart < 6000;
     }

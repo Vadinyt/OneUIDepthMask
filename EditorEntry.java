@@ -32,6 +32,10 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
         try {
             if (token < 0 || SystemClock.uptimeMillis()-token > 10000
                     || StartupProfiler.isHookGroupDisabled("disable_editor_transition")) return;
+            if (!a.getIntent().getBooleanExtra("lock_bouncer_enabled", false)) {
+                Log.i(TAG, "EDITOR_ENTRY_SKIP native_or_unknown");
+                return;
+            }
             View root = a.findViewById(android.R.id.content);
             if (root == null || !root.isAttachedToWindow() || !root.isShown()
                     || root.getWidth() == 0 || root.getHeight() == 0
@@ -56,7 +60,7 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
     private long startedAt;
     private final ViewTreeObserver.OnDrawListener draws = () -> countDraw();
     private int frames;
-    private boolean done, started;
+    private boolean done, started, primed;
     private float ownScale = 1f;
     private final Runnable timeout = () -> finish(started ? "animation_timeout" : "focus_timeout");
     private final ViewTreeObserver.OnWindowFocusChangeListener focusListener = this::focusChanged;
@@ -92,10 +96,21 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
     private void arm() {
         try {
             if (!valid()) { finish("invalid"); return; }
+            // The intent selects the visual path only. Android decides whether we are unlocked.
+            if (!EditorEntryPolicy.needsEntry(activity.getIntent().getBooleanExtra("lock_bouncer_enabled", false),
+                    keyguard != null && !keyguard.isDeviceLocked(), allowed())) {
+                finish("not_ready_at_predraw");
+                return;
+            }
             view.addOnAttachStateChangeListener(this);
             view.getViewTreeObserver().addOnWindowFocusChangeListener(focusListener);
             view.postDelayed(timeout, EditorEntryPolicy.WAIT_MS);
             if (view.hasWindowFocus()) run();
+            else {
+                primed = true;
+                set(0f);
+                Log.i(TAG, "EDITOR_ENTRY_PRIMED post_auth");
+            }
         } catch (Throwable err) { finish("arm_error"); }
     }
 
@@ -120,7 +135,7 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
                     view.postDelayed(timeout, (long)(EditorEntryPolicy.DURATION_MS * durationScale) + 650);
                     view.getViewTreeObserver().addOnDrawListener(draws);
                     Log.i(TAG, "EDITOR_ENTRY_BEGIN waitMs=" + wait + " focus=true");
-                    set(0f);
+                    if (!primed) set(0f);
                     Choreographer.getInstance().postFrameCallback(step);
                 }
             }
@@ -163,8 +178,8 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
             if (started) observer.removeOnDrawListener(draws);
         }
         if (started) Choreographer.getInstance().removeFrameCallback(step);
-        if (started && view.getScaleX() == ownScale) view.setScaleX(1f);
-        if (started && view.getScaleY() == ownScale) view.setScaleY(1f);
+        if ((started || primed) && view.getScaleX() == ownScale) view.setScaleX(1f);
+        if ((started || primed) && view.getScaleY() == ownScale) view.setScaleY(1f);
         Log.i(TAG, "EDITOR_ENTRY_FINISH reason=" + reason + " draws=" + frames
                 + " motionMs=" + (startedAt == 0 ? 0 : SystemClock.uptimeMillis()-startedAt)
                 + " totalMs=" + (SystemClock.uptimeMillis()-armed));

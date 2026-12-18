@@ -16,7 +16,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** SystemUI diagnostics and wallpaper recovery. Never changes keyguard authentication or launch arguments. */
+/** SystemUI preview timeout, diagnostics and wallpaper recovery. Never changes keyguard authentication or launch arguments. */
 final class EditorTransitionBridge {
     private static final String TAG = EditorTransitionPolicy.LOG_TAG;
     private static final AtomicBoolean installed = new AtomicBoolean();
@@ -26,6 +26,7 @@ final class EditorTransitionBridge {
     static void install(DressroomModule module, ClassLoader loader) {
         if (!EditorTransitionPolicy.isSupportedSdk(Build.VERSION.SDK_INT)
                 || disabled() || !installed.compareAndSet(false, true)) return;
+        installPreviewDeadline(module, loader);
         installStartTelemetry(module, loader);
         if (StartupProfiler.isHookGroupDisabled("trace_editor_gate")) installGateTelemetry(module, loader);
         installStarterTelemetry(module, loader);
@@ -36,20 +37,56 @@ final class EditorTransitionBridge {
         return StartupProfiler.isHookGroupDisabled("disable_editor_transition");
     }
 
+    // Samsung queries this synchronously after startEditActivity(false). Consume once.
+    private record Preview(java.lang.ref.WeakReference<Object> owner, long time) {}
+    private static final ThreadLocal<Preview> preview = new ThreadLocal<>();
+
+    private static void installPreviewDeadline(DressroomModule module, ClassLoader loader) {
+        if (Build.VERSION.SDK_INT != 37) return;
+        try {
+            Class<?> cls = Class.forName("com.android.systemui.keyguard.KeyguardEditModeControllerImpl", false, loader);
+            Method m = cls.getDeclaredMethod("getDurationForCancelAnim");
+            if (m.getReturnType() != long.class) return;
+            module.hook(m).setId("oneuidepth.v0611-preview").intercept(chain -> {
+                Preview pending = preview.get();
+                preview.remove();
+                Object result = chain.proceed();
+                if (pending != null && result instanceof Long stock && !disabled()) {
+                    long duration = EditorEntryPolicy.previewDeadline(stock, Build.VERSION.SDK_INT,
+                            android.os.SystemClock.uptimeMillis() - pending.time(),
+                            pending.owner().get() == chain.getThisObject());
+                    Log.i(TAG, "EDITOR_PREVIEW_TIMEOUT stockMs=" + stock + " effectiveMs=" + duration);
+                    return duration;
+                }
+                return result;
+            });
+        } catch (Throwable t) { hookSkip("getDurationForCancelAnim", t); }
+    }
+
     private static void installStartTelemetry(DressroomModule module, ClassLoader loader) {
         try {
             Class<?> cls = Class.forName("com.android.systemui.keyguard.KeyguardEditModeControllerImpl", false, loader);
             Method m = cls.getDeclaredMethod("startEditActivity", Context.class, boolean.class);
             module.hook(m).setId("oneuidepth.v067-sysui-edit-start").intercept(chain -> {
+                preview.remove();
+                boolean nativePreview = false;
                 try {
                     if (!disabled() && chain.getArg(0) instanceof Context ctx) {
                         boolean ups = ultraPowerSaving(chain.getThisObject());
+                        boolean reduced = removeAnimations(ctx);
+                        nativePreview = Build.VERSION.SDK_INT == 37 && Boolean.FALSE.equals(chain.getArg(1))
+                                && !ups && !reduced && android.animation.ValueAnimator.areAnimatorsEnabled()
+                                && !StartupProfiler.isHookGroupDisabled("disable_preview_grace");
                         Log.i(TAG, EditorTransitionPolicy.formatStartDiag(
-                                Boolean.TRUE.equals(chain.getArg(1)), removeAnimations(ctx), ups,
+                                Boolean.TRUE.equals(chain.getArg(1)), reduced, ups,
                                 Build.VERSION.SDK_INT));
                     }
                 } catch (Throwable ignored) {}
-                return chain.proceed();
+                Object controller = chain.getThisObject();
+                Object result = chain.proceed();
+                if (nativePreview) preview.set(new Preview(new java.lang.ref.WeakReference<>(controller),
+                        android.os.SystemClock.uptimeMillis()));
+                return result;
             });
         } catch (Throwable t) { hookSkip("startEditActivity", t); }
     }

@@ -15,7 +15,8 @@ public final class V069FocusTest {
         check(s.contains("addOnWindowFocusChangeListener") && s.contains("removeOnWindowFocusChangeListener"));
         check(!s.contains("postOnAnimation") && !s.contains("isKeyguardLocked()"));
         check(s.contains("!keyguard.isDeviceLocked()") && s.contains("view.hasWindowFocus()"));
-        check(s.indexOf("set(0f)") > s.indexOf("case BEGIN"));
+        check(s.indexOf("set(0f)") > s.indexOf("EditorEntryPolicy.needsEntry(") && s.contains("if (!primed) set(0f);"));
+        check(s.indexOf("postFrameCallback(step)") > s.indexOf("case BEGIN") && s.contains("(started || primed)"));
         check(!s.contains("PluginContext") && !s.contains("Class.forName"));
         System.out.println("V069FocusTest OK");
     }
