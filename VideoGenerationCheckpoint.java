@@ -195,13 +195,19 @@ final class VideoGenerationCheckpoint {
             tmp.delete();
             return false;
         }
-        if (target.exists() && !target.delete()) {
+        try {
+            java.nio.file.Files.move(tmp.toPath(), target.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return true;
+        } catch (java.nio.file.AtomicMoveNotSupportedException unsupported) {
+            // Keep the previous checkpoint intact on filesystems without atomic replacement.
+            tmp.delete();
+            return false;
+        } catch (IOException | SecurityException failure) {
             tmp.delete();
             return false;
         }
-        boolean ok = tmp.renameTo(target);
-        if (!ok) tmp.delete();
-        return ok;
     }
 
     static Snapshot load(File target, Key expectedKey) {
@@ -216,8 +222,7 @@ final class VideoGenerationCheckpoint {
                 new InputStreamReader(new FileInputStream(target), StandardCharsets.UTF_8))) {
             String header = in.readLine();
             if (!HEADER.equals(header)) {
-                target.delete();
-                return null;
+                throw new IOException("Invalid or incompatible checkpoint");
             }
             String line;
             while ((line = in.readLine()) != null) {
@@ -225,8 +230,7 @@ final class VideoGenerationCheckpoint {
                 String[] parts = line.split("\t");
                 if ("key".equals(parts[0]) && parts.length == 2) {
                     if (!expected.equals(parts[1])) {
-                        target.delete();
-                        return null;
+                        throw new IOException("Invalid or incompatible checkpoint");
                     }
                     keyMatched = true;
                 } else if ("stats".equals(parts[0]) && parts.length == 6) {
@@ -239,13 +243,11 @@ final class VideoGenerationCheckpoint {
                     long pts = Long.parseLong(parts[1]);
                     int idx = Integer.parseInt(parts[2]);
                     if (pts < 0L || idx < 0) {
-                        target.delete();
-                        return null;
+                        throw new IOException("Invalid or incompatible checkpoint");
                     }
                     frames.put(pts, idx);
                 } else {
-                    target.delete();
-                    return null;
+                    throw new IOException("Invalid or incompatible checkpoint");
                 }
             }
         } catch (IOException | RuntimeException corrupt) {
