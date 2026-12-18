@@ -16,7 +16,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Native animation override experiment. Never changes keyguard authentication or launch arguments. */
+/** SystemUI diagnostics and wallpaper recovery. Never changes keyguard authentication or launch arguments. */
 final class EditorTransitionBridge {
     private static final String TAG = EditorTransitionPolicy.LOG_TAG;
     private static final AtomicBoolean installed = new AtomicBoolean();
@@ -27,44 +27,13 @@ final class EditorTransitionBridge {
         if (!EditorTransitionPolicy.isSupportedSdk(Build.VERSION.SDK_INT)
                 || disabled() || !installed.compareAndSet(false, true)) return;
         installStartTelemetry(module, loader);
-        installGateTelemetry(module, loader);
+        if (StartupProfiler.isHookGroupDisabled("trace_editor_gate")) installGateTelemetry(module, loader);
         installStarterTelemetry(module, loader);
         installWallpaperFallback(module, loader);
     }
 
     private static boolean disabled() {
         return StartupProfiler.isHookGroupDisabled("disable_editor_transition");
-    }
-
-    /** Called before the native editor onCreate; no claim that WM will honor the override. */
-    static void applyNativeOpenTransition(Activity activity) {
-        if (activity == null || !EditorTransitionPolicy.isSupportedSdk(Build.VERSION.SDK_INT)
-                || disabled()) return;
-        try {
-            Intent intent = activity.getIntent();
-            if (intent == null || !EditorTransitionPolicy.shouldInstrumentIntent(
-                    intent.getAction(), intent.getPackage())
-                    || !EditorTransitionPolicy.EDIT_MAIN_ACTIVITY.equals(activity.getClass().getName())
-                    || !EditorTransitionPolicy.EDITOR_PACKAGE.equals(activity.getPackageName())) return;
-            KeyguardManager km = activity.getSystemService(KeyguardManager.class);
-            PowerManager pm = activity.getSystemService(PowerManager.class);
-            boolean locked = km == null || km.isDeviceLocked();
-            boolean powerSave = pm == null || pm.isPowerSaveMode();
-            boolean remove = removeAnimations(activity);
-            boolean valid = !activity.isFinishing() && !activity.isDestroyed()
-                    && activity.getWindow() != null;
-            if (!EditorTransitionPolicy.canApplyNativeOpenTransition(locked, remove, powerSave, valid)) {
-                Log.i(TAG, "EDITOR_TRANSITION_SKIP deviceLocked=" + locked + " removeAnim=" + remove
-                        + " powerSave=" + powerSave + " valid=" + valid);
-                return;
-            }
-            activity.overrideActivityTransition(Activity.OVERRIDE_TRANSITION_OPEN,
-                    android.R.anim.fade_in, android.R.anim.fade_out);
-            Log.i(TAG, "EDITOR_TRANSITION_OVERRIDE_REQUESTED api=overrideActivityTransition"
-                    + " keyguardShowing=" + km.isKeyguardLocked());
-        } catch (Throwable t) {
-            Log.w(TAG, "EDITOR_TRANSITION_APPLY_FAILED " + t.getClass().getSimpleName());
-        }
     }
 
     private static void installStartTelemetry(DressroomModule module, ClassLoader loader) {

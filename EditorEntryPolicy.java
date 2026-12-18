@@ -1,0 +1,22 @@
+package dev.denver.dressroomadvanced;
+
+final class EditorEntryPolicy {
+    static final long WAIT_MS = 850;
+    static final int DURATION_MS = 330;
+    enum Action { WAIT, BEGIN, CANCEL }
+
+    static Action decide(long age, boolean focused, boolean unlocked, boolean valid) {
+        if (!valid || age < 0 || age >= WAIT_MS) return Action.CANCEL;
+        return focused && unlocked ? Action.BEGIN : Action.WAIT;
+    }
+
+    static boolean plugin(String pkg, long sinceStart) {
+        return "com.samsung.systemui.lockstar".equals(pkg) && sinceStart >= 0 && sinceStart < 6000;
+    }
+
+    static float scale(float fraction) {
+        return 1f + .075f * (1f - Math.max(0f, Math.min(1f, fraction)));
+    }
+
+    private EditorEntryPolicy() {}
+}

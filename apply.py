@@ -7,7 +7,7 @@ import argparse, subprocess
 
 EXPECTED='7580179633fb6942f689547d3805fd9241424b08'
 BASE='app/src/main/java/dev/denver/dressroomadvanced'
-NEW=('EditorTransitionBridge.java','EditorTransitionPolicy.java','FastAlphaPngEncoder.java','EditorResourceWarmup.java','VideoFrameMemo.java','VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java','VideoSourceCopy.java','StartupProfiler.java','DexMappingCache.java','VideoSequentialTiming.java', 'VideoSequentialDecoder.java','VideoTemporalPropagator.java','VideoGenerationCheckpoint.java','WidgetPreferencesCache.java','PluginLookupCache.java','VideoFrameTaskGuard.java')
+NEW=('EditorEntry.java','EditorEntryPolicy.java','EditorTransitionBridge.java','EditorTransitionPolicy.java','FastAlphaPngEncoder.java','EditorResourceWarmup.java','VideoFrameMemo.java','VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java','VideoSourceCopy.java','StartupProfiler.java','DexMappingCache.java','VideoSequentialTiming.java', 'VideoSequentialDecoder.java','VideoTemporalPropagator.java','VideoGenerationCheckpoint.java','WidgetPreferencesCache.java','PluginLookupCache.java','VideoFrameTaskGuard.java')
 
 def replace_once(text,old,new):
     if text.count(old)!=1: raise ValueError(f'Unexpected upstream anchor: {old[:100]!r} ({text.count(old)})')
@@ -174,11 +174,14 @@ def patch_module(s):
                     Class<?> editAct = Class.forName(
                             "com.samsung.android.app.dressroom.presentation.preview.activity.EditMainActivity",
                             false, loader);
+                    EditorEntry.install(this, loader);
                     Method onCreate = editAct.getDeclaredMethod("onCreate", android.os.Bundle.class);
                     record(hook(onCreate)
                             .setId("dressroom-advanced.v055-editor-timing")
                             .intercept(chain -> {
                                 Object self = chain.getThisObject();
+                                final long entryToken = self instanceof android.app.Activity entryActivity
+                                        ? EditorEntry.begin(entryActivity, chain.getArg(0) != null) : -1L;
                                 if (self instanceof android.app.Activity preActivity) {
                                     DexMappingCache.retryAttachContextAsync(preActivity);
                                 }
@@ -207,6 +210,7 @@ def patch_module(s):
                                                     android.view.ViewTreeObserver cur = decor.getViewTreeObserver();
                                                     if (cur != null && cur.isAlive()) cur.removeOnPreDrawListener(this);
                                                     drawTrace.close();
+                                                    EditorEntry.firstPreDraw(activity, entryToken);
                                                     StartupProfiler.recordTransitionPhase("createToPreDraw",
                                                             StartupProfiler.elapsedNanos() - afterCreate);
                                                     StartupProfiler.firstDraw(
@@ -251,8 +255,6 @@ def patch_module(s):
 '''
     anchor='                            BuiltInWallpaperMotion.install(this, classes);'
     s=replace_once(s,anchor,'                            EditorTransitionBridge.install(this, classes);\n'+anchor)
-    anchor='                                    DexMappingCache.retryAttachContextAsync(preActivity);'
-    s=replace_once(s,anchor,anchor+'\n                                    EditorTransitionBridge.applyNativeOpenTransition(preActivity);')
     return s
 
 def patch_runtime(s):
