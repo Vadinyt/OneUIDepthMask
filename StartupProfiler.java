@@ -249,8 +249,24 @@ final class StartupProfiler {
                 new long[] { 400L, 900L, 1600L, 2500L, 4000L });
     }
 
+    private static final java.util.concurrent.atomic.AtomicBoolean firstDrawTrace =
+            new java.util.concurrent.atomic.AtomicBoolean(true);
+    private static final java.util.concurrent.atomic.AtomicBoolean firstColdPolicy =
+            new java.util.concurrent.atomic.AtomicBoolean(true);
+    static void coldPolicy() {
+        if (enabled && firstColdPolicy.getAndSet(false)) {
+            Log.i(TAG, "EDITOR_COLD_POLICY speculativeWarmup=false nativePreviewTimeout=true");
+        }
+    }
+
     static SlowCreateTrace traceBeforeDraw() {
-        if (!enabled || !isHookGroupDisabled("trace_slow_create")) return new SlowCreateTrace();
+        if (!enabled) return new SlowCreateTrace();
+        boolean first = firstDrawTrace.getAndSet(false);
+        if (!isHookGroupDisabled("trace_slow_create")) {
+            if (!first || isHookGroupDisabled("disable_stall_trace")) return new SlowCreateTrace();
+            return new SlowCreateTrace(Thread.currentThread(), elapsedNanos(), "EDITOR_BEFORE_DRAW_SAMPLE",
+                    new long[] { 1000L, 2200L });
+        }
         return new SlowCreateTrace(Thread.currentThread(), elapsedNanos(), "EDITOR_BEFORE_DRAW_SAMPLE",
                 new long[] { 250L, 600L, 1000L });
     }

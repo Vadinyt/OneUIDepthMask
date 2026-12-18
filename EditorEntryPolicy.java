@@ -10,10 +10,9 @@ final class EditorEntryPolicy {
         return focused && unlocked ? Action.BEGIN : Action.WAIT;
     }
 
-    // Only the observed Samsung API 37 normal-mode timeout is eligible.
-    static long previewDeadline(long stock, int sdk, long sinceLaunch, boolean sameController) {
-        return sameController && sdk == 37 && stock == 4000L
-                && sinceLaunch >= 0 && sinceLaunch < 100 ? 7500L : stock;
+    // Profiling switch for comparing prior releases. Native startup is the default.
+    static boolean allowSpeculativeWarmup(boolean explicitlyEnabled, boolean disabled) {
+        return explicitlyEnabled && !disabled;
     }
 
     static boolean needsEntry(boolean bouncer, boolean unlocked, boolean enabled) {

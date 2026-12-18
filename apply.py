@@ -219,6 +219,14 @@ def patch_module(s):
                                                             "EditMainActivity",
                                                             StartupProfiler.elapsedNanos() - launchStart);
                                                     EditorEntry.firstPreDraw(activity, entryToken);
+                                                    if (cur != null && cur.isAlive()
+                                                            && decor.isHardwareAccelerated()) {
+                                                        try {
+                                                            cur.registerFrameCommitCallback(() ->
+                                                                    StartupProfiler.recordTransitionPhase("createToFrameCommit",
+                                                                            StartupProfiler.elapsedNanos() - launchStart));
+                                                        } catch (RuntimeException ignored) {}
+                                                    }
                                                     return true;
                                                 }
                                             });
@@ -236,8 +244,14 @@ def patch_module(s):
         try {
             if (!(self instanceof android.app.Activity activity)
                     || activity.getIntent() == null
-                    || !"com.samsung.dressroom.intent.action.SHOW_LOCK_EDITOR".equals(activity.getIntent().getAction())
-                    || StartupProfiler.isHookGroupDisabled("disable_editor_warmup")) return null;
+                    || !"com.samsung.dressroom.intent.action.SHOW_LOCK_EDITOR".equals(activity.getIntent().getAction())) return null;
+            boolean enabled = EditorEntryPolicy.allowSpeculativeWarmup(
+                    StartupProfiler.isHookGroupDisabled("enable_editor_warmup"),
+                    StartupProfiler.isHookGroupDisabled("disable_editor_warmup"));
+            if (!enabled) {
+                StartupProfiler.coldPolicy();
+                return null;
+            }
             android.content.Context app = activity.getApplicationContext();
             if (app == null) return null;
             return EditorResourceWarmup.start(

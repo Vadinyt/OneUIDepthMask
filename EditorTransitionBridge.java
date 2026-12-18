@@ -16,18 +16,22 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** SystemUI preview timeout, diagnostics and wallpaper recovery. Never changes keyguard authentication or launch arguments. */
+/** SystemUI diagnostics and wallpaper recovery. Never changes keyguard authentication or launch arguments. */
 final class EditorTransitionBridge {
     private static final String TAG = EditorTransitionPolicy.LOG_TAG;
     private static final AtomicBoolean installed = new AtomicBoolean();
+    private static volatile long lastNativeLaunchMs = -1;
+    private static final java.util.concurrent.atomic.AtomicInteger cancellationSamples =
+            new java.util.concurrent.atomic.AtomicInteger();
+
 
     private EditorTransitionBridge() {}
 
     static void install(DressroomModule module, ClassLoader loader) {
         if (!EditorTransitionPolicy.isSupportedSdk(Build.VERSION.SDK_INT)
                 || disabled() || !installed.compareAndSet(false, true)) return;
-        installPreviewDeadline(module, loader);
         installStartTelemetry(module, loader);
+        installCancellationTelemetry(module, loader);
         if (StartupProfiler.isHookGroupDisabled("trace_editor_gate")) installGateTelemetry(module, loader);
         installStarterTelemetry(module, loader);
         installWallpaperFallback(module, loader);
@@ -37,58 +41,53 @@ final class EditorTransitionBridge {
         return StartupProfiler.isHookGroupDisabled("disable_editor_transition");
     }
 
-    // Samsung queries this synchronously after startEditActivity(false). Consume once.
-    private record Preview(java.lang.ref.WeakReference<Object> owner, long time) {}
-    private static final ThreadLocal<Preview> preview = new ThreadLocal<>();
-
-    private static void installPreviewDeadline(DressroomModule module, ClassLoader loader) {
-        if (Build.VERSION.SDK_INT != 37) return;
-        try {
-            Class<?> cls = Class.forName("com.android.systemui.keyguard.KeyguardEditModeControllerImpl", false, loader);
-            Method m = cls.getDeclaredMethod("getDurationForCancelAnim");
-            if (m.getReturnType() != long.class) return;
-            module.hook(m).setId("oneuidepth.v0611-preview").intercept(chain -> {
-                Preview pending = preview.get();
-                preview.remove();
-                Object result = chain.proceed();
-                if (pending != null && result instanceof Long stock && !disabled()) {
-                    long duration = EditorEntryPolicy.previewDeadline(stock, Build.VERSION.SDK_INT,
-                            android.os.SystemClock.uptimeMillis() - pending.time(),
-                            pending.owner().get() == chain.getThisObject());
-                    Log.i(TAG, "EDITOR_PREVIEW_TIMEOUT stockMs=" + stock + " effectiveMs=" + duration);
-                    return duration;
-                }
-                return result;
-            });
-        } catch (Throwable t) { hookSkip("getDurationForCancelAnim", t); }
-    }
-
     private static void installStartTelemetry(DressroomModule module, ClassLoader loader) {
         try {
             Class<?> cls = Class.forName("com.android.systemui.keyguard.KeyguardEditModeControllerImpl", false, loader);
             Method m = cls.getDeclaredMethod("startEditActivity", Context.class, boolean.class);
             module.hook(m).setId("oneuidepth.v067-sysui-edit-start").intercept(chain -> {
-                preview.remove();
-                boolean nativePreview = false;
                 try {
                     if (!disabled() && chain.getArg(0) instanceof Context ctx) {
                         boolean ups = ultraPowerSaving(chain.getThisObject());
                         boolean reduced = removeAnimations(ctx);
-                        nativePreview = Build.VERSION.SDK_INT == 37 && Boolean.FALSE.equals(chain.getArg(1))
-                                && !ups && !reduced && android.animation.ValueAnimator.areAnimatorsEnabled()
-                                && !StartupProfiler.isHookGroupDisabled("disable_preview_grace");
+                        lastNativeLaunchMs = Boolean.FALSE.equals(chain.getArg(1))
+                                ? android.os.SystemClock.uptimeMillis() : -1;
+                        cancellationSamples.set(0);
                         Log.i(TAG, EditorTransitionPolicy.formatStartDiag(
                                 Boolean.TRUE.equals(chain.getArg(1)), reduced, ups,
                                 Build.VERSION.SDK_INT));
                     }
                 } catch (Throwable ignored) {}
-                Object controller = chain.getThisObject();
-                Object result = chain.proceed();
-                if (nativePreview) preview.set(new Preview(new java.lang.ref.WeakReference<>(controller),
-                        android.os.SystemClock.uptimeMillis()));
-                return result;
+                return chain.proceed();
             });
         } catch (Throwable t) { hookSkip("startEditActivity", t); }
+    }
+
+    /** Report the caller of early cancellation; never alter its timing or result. */
+    private static void installCancellationTelemetry(DressroomModule module, ClassLoader loader) {
+        try {
+            Class<?> cls = Class.forName("com.android.systemui.keyguard.animator.KeyguardEditModeAnimatorController", false, loader);
+            Method m = cls.getDeclaredMethod("startCancelAnimation");
+            if (m.getReturnType() != void.class) return;
+            module.hook(m).setId("oneuidepth.v0612-cancel-origin").intercept(chain -> {
+                try {
+                    long launch = lastNativeLaunchMs;
+                    long age = android.os.SystemClock.uptimeMillis() - launch;
+                    if (!disabled() && launch >= 0 && age >= 0 && age <= 12000 && cancellationSamples.getAndIncrement() < 3) {
+                        StringBuilder callers = new StringBuilder();
+                        int count = 0;
+                        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                            if (!frame.getClassName().startsWith("com.android.systemui.keyguard.")) continue;
+                            if (count++ >= 8) break;
+                            if (callers.length() > 0) callers.append(" > ");
+                            callers.append(frame.getClassName()).append('.').append(frame.getMethodName());
+                        }
+                        Log.i(TAG, "EDITOR_CANCEL_ORIGIN ageMs=" + age + " callers=" + callers);
+                    }
+                } catch (RuntimeException | LinkageError ignored) {}
+                return chain.proceed();
+            });
+        } catch (Throwable t) { hookSkip("startCancelAnimation", t); }
     }
 
     private static void installGateTelemetry(DressroomModule module, ClassLoader loader) {
