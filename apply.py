@@ -184,7 +184,10 @@ def patch_module(s):
                                 }
                                 long createStart = StartupProfiler.elapsedNanos();
                                 long createCpuStart = StartupProfiler.threadCpuNanos();
-                                Object res = chain.proceed();
+                                Object res;
+                                try (StartupProfiler.SlowCreateTrace _trace = StartupProfiler.traceSlowCreate()) {
+                                    res = chain.proceed();
+                                }
                                 long createElapsed = StartupProfiler.elapsedNanos() - createStart;
                                 long createCpuElapsed = createCpuStart < 0L ? -1L : (StartupProfiler.threadCpuNanos() - createCpuStart);
                                 StartupProfiler.activityCreateEnd("EditMainActivity", createElapsed, createCpuElapsed);

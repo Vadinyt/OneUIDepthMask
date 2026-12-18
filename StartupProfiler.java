@@ -230,6 +230,62 @@ final class StartupProfiler {
         }
     }
 
+    /**
+     * Opt-in bounded stack sampling of the existing onCreate invocation only.
+     * Disabled by default: no worker, lifecycle hook, or async provider initialization.
+     * Enable with debug.oneuidm.trace_slow_create=true before reproducing a cold launch.
+     */
+    static SlowCreateTrace traceSlowCreate() {
+        if (!enabled || !isHookGroupDisabled("trace_slow_create")) return new SlowCreateTrace();
+        return new SlowCreateTrace(Thread.currentThread(), elapsedNanos());
+    }
+
+    private static final class SlowTraceExecutor {
+        static final java.util.concurrent.ScheduledThreadPoolExecutor POOL = create();
+        private static java.util.concurrent.ScheduledThreadPoolExecutor create() {
+            java.util.concurrent.ScheduledThreadPoolExecutor pool =
+                    new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+                        Thread t = new Thread(r, "OneUI-startup-sampler");
+                        t.setDaemon(true);
+                        return t;
+                    });
+            pool.setRemoveOnCancelPolicy(true);
+            pool.setKeepAliveTime(8L, java.util.concurrent.TimeUnit.SECONDS);
+            pool.allowCoreThreadTimeOut(true);
+            return pool;
+        }
+    }
+
+    static final class SlowCreateTrace implements AutoCloseable {
+        private final java.util.ArrayList<java.util.concurrent.ScheduledFuture<?>> pending =
+                new java.util.ArrayList<>();
+        private volatile boolean closed;
+        private SlowCreateTrace() {}
+        private SlowCreateTrace(Thread target, long beginNs) {
+            for (long delay : new long[] { 400L, 900L, 1600L, 2500L, 4000L }) {
+                pending.add(SlowTraceExecutor.POOL.schedule(() -> {
+                    if (closed) return;
+                    try {
+                        StackTraceElement[] frames = target.getStackTrace();
+                        if (closed) return;
+                        StringBuilder stack = new StringBuilder();
+                        for (int i = 0; i < Math.min(20, frames.length); i++) {
+                            if (i > 0) stack.append(" > ");
+                            stack.append(frames[i].getClassName()).append('.').append(frames[i].getMethodName());
+                        }
+                        Log.i(TAG, "EDITOR_SLOW_CREATE_SAMPLE elapsedMs=" + formatMs(elapsedNanos() - beginNs)
+                                + " state=" + target.getState() + " stack=" + stack);
+                    } catch (RuntimeException ignored) {}
+                }, delay, java.util.concurrent.TimeUnit.MILLISECONDS));
+            }
+        }
+        @Override public void close() {
+            closed = true;
+            for (java.util.concurrent.ScheduledFuture<?> task : pending) task.cancel(false);
+            pending.clear();
+        }
+    }
+
     static long initBeginNanos() {
         return initBeginNs;
     }

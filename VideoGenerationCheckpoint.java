@@ -169,6 +169,10 @@ final class VideoGenerationCheckpoint {
 
     private VideoGenerationCheckpoint() {}
 
+    static boolean shouldSave(int completedFrames) {
+        return completedFrames > 0 && completedFrames % 12 == 0;
+    }
+
     static boolean save(File target, Snapshot snapshot) {
         if (target == null || snapshot == null) return false;
         File parent = target.getParentFile();

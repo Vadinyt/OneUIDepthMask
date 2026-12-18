@@ -365,6 +365,8 @@ public final class VideoDepthBroker extends ContentProvider {
                 if (running != null) cancelRunningLocked("retry");
                 if (isValidSha(arg)) {
                     new File(directory, arg + ".attempt").delete();
+                    VideoGenerationCheckpoint.clear(new File(directory, arg + ".v059.ckpt"));
+                    clearDir(new File(directory, arg + ".v059.ckpt.masks"));
                 } else {
                     File[] markers = directory.listFiles((d, n) -> n.endsWith(".attempt"));
                     if (markers != null) for (File marker : markers) marker.delete();
@@ -530,11 +532,19 @@ public final class VideoDepthBroker extends ContentProvider {
         boolean manualRetry = fromEditor && extras != null && extras.getBoolean("manualRetry", false);
         if (attempt.isFile() && !manualRetry) {
             String prevReason = readAttemptReason(attempt);
-            Log.i(TAG, "VIDEO_RETRY_SUPPRESSED sha=" + arg.substring(0, 8) + " reason=" + prevReason);
-            Bundle b = state(fromEditor ? "failed" : "failed_retry_in_editor");
-            b.putString("reason", prevReason);
-            b.putBoolean("retryable", false);
-            return b;
+            boolean interrupted = "in_progress".equals(prevReason)
+                    && new File(directory, arg + ".v059.ckpt").isFile();
+            if (!interrupted) {
+                Log.i(TAG, "VIDEO_RETRY_SUPPRESSED sha=" + arg.substring(0, 8) + " reason=" + prevReason);
+                Bundle b = state(fromEditor ? "failed" : "failed_retry_in_editor");
+                b.putString("reason", prevReason);
+                b.putBoolean("retryable", false);
+                return b;
+            }
+            if (allowSubmit) {
+                attempt.delete();
+                Log.i(TAG, "VIDEO_CKPT_RECOVERY_ALLOWED sha=" + arg.substring(0, 8));
+            }
         }
         if (!allowSubmit) return state("missing");
 
@@ -699,7 +709,8 @@ public final class VideoDepthBroker extends ContentProvider {
                         : msg.contains("too_large") ? "too_large"
                         : "generation_error";
                 writeAttemptReason(attempt, code);
-                transitionChecked(jobId, VideoGenerationState.State.FAILED, code);
+                if (stateMachine.snapshot().state() != VideoGenerationState.State.INVALID_GEOMETRY)
+                    transitionChecked(jobId, VideoGenerationState.State.FAILED, code);
                 Log.w(TAG, "VIDEO_JOB_FAILED sha=" + sha.substring(0, 8) + " reason=" + code + " detail=" + msg);
                 Log.w(TAG, "VIDEO_AUTO_FAILED " + e.getClass().getSimpleName() + ": " + msg);
             }
@@ -708,6 +719,10 @@ public final class VideoDepthBroker extends ContentProvider {
             temp.delete();
             previewTemp.delete();
             synchronized (this) {
+                if (isCancelled(token) && !stopReasonForToken(token).shouldPreserveCheckpoint()) {
+                    VideoGenerationCheckpoint.clear(ckptFile);
+                    clearDir(ckptMaskDir);
+                }
                 cancelReasons.remove(token);
                 if (activeJobToken.get() == token) {
                     running = null;
@@ -767,6 +782,9 @@ public final class VideoDepthBroker extends ContentProvider {
             extractor.setDataSource(video.getAbsolutePath());
             int durationMs = Integer.parseInt(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
             String rotation = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+            Log.i(TAG, "VIDEO_SOURCE_GEOMETRY sha=" + sha.substring(0, 8)
+                    + " requested=" + w + "x" + h + " durationMs=" + durationMs
+                    + " rotation=" + (rotation == null ? "unknown" : rotation));
             if (durationMs < 1 || durationMs > 30000 || (rotation != null && !"0".equals(rotation))) {
                 transitionChecked(jobId, VideoGenerationState.State.INVALID_GEOMETRY, "unsupported duration or rotation");
                 throw new IOException("Unsupported duration or rotation");
@@ -849,6 +867,8 @@ public final class VideoDepthBroker extends ContentProvider {
 
             // Mutable state shared across sequential decoder and fallback path.
             final int[][] refState = new int[3][]; // [0]=thumbRef, [1]=refMaskPixels, [2]=propMaskPixels
+            final boolean[][] subjectRegion = new boolean[1][];
+            final Map<String, Integer> motionReasons = new TreeMap<>();
             final long[] metaState = new long[3];  // [0]=bytes, [1]=recommendedIntervalUs, [2]=refPts
             metaState[0] = bytes;
             metaState[1] = recommendedIntervalUs;
@@ -857,7 +877,7 @@ public final class VideoDepthBroker extends ContentProvider {
             countState[2] = localDetections;
             countState[3] = localReused;
             countState[6] = referenceIndex;
-            final boolean[] flagState = new boolean[2]; // [0]=firstPreviewWritten, [1]=referenceUseful
+            final boolean[] flagState = new boolean[] { false, false, true }; // [0]=firstPreviewWritten, [1]=referenceUseful, [2]=checkpointWritable
             flagState[0] = firstPreviewWritten;
             flagState[1] = referenceUseful;
             final long[] timeState = new long[5]; // [0]=motionNs, [1]=propagateNs, [2]=detectNs, [3]=encodeNs, [4]=zipNs
@@ -932,7 +952,9 @@ public final class VideoDepthBroker extends ContentProvider {
                         lastRecoveredUseful = Boolean.TRUE.equals(recoveredUseful.get(idx));
                     }
 
-                    if (recoverOk && !recoveredPrefix.isEmpty()) {
+                    if (recoverOk && !recoveredPrefix.isEmpty()
+                            && recoveredPrefix.size() == prevCkpt.completedCount()
+                            && prevCkpt.detections + prevCkpt.reused + prevCkpt.propagated == recoveredPrefix.size()) {
                         // Phase 2: Commit validated masks, timeline, and progressive preview payloads.
                         for (java.util.Map.Entry<Integer, byte[]> e : recoveredMasks.entrySet()) {
                             int idx = e.getKey();
@@ -1002,7 +1024,29 @@ public final class VideoDepthBroker extends ContentProvider {
                     VideoGenerationCheckpoint.clear(ckptFile);
                     clearDir(ckptMaskDir);
                     benchCheckpointStatus = "missing_masks_reset";
+                } else if (ckptMaskDir.isDirectory()) {
+                    // Includes invalidated previous algorithm checkpoints and orphan masks.
+                    clearDir(ckptMaskDir);
                 }
+
+                final Runnable finishFrame = () -> {
+                    countState[1]++;
+                    if (flagState[2] && VideoGenerationCheckpoint.shouldSave(countState[1])) {
+                        synchronized (VideoDepthBroker.this) {
+                            if (token == activeJobToken.get() && !isCancelled(token)) {
+                                boolean saved = VideoGenerationCheckpoint.save(ckptFile,
+                                        new VideoGenerationCheckpoint.Snapshot(ckptKey, countState[2],
+                                                countState[3], countState[4], countState[5],
+                                                flagState[0], ckptFrames));
+                                if (!saved) Log.w(TAG, "VIDEO_CKPT_SAVE_FAILED frames=" + countState[1]);
+                            }
+                        }
+                    }
+                    stateMachine.progress(jobId, countState[1], totalFrames, countState[2],
+                            countState[3] + countState[4], flagState[0]);
+                    if (countState[1] % 12 == 0)
+                        Log.i(TAG, "VIDEO_AUTO_PROGRESS " + countState[1] + "/" + totalFrames);
+                };
 
                 // Shared production frame processor used by both MediaCodecSequential and MediaMetadataRetriever fallback.
                 final VideoSequentialDecoder.FrameConsumer processFrame = (pts, frame) -> {
@@ -1028,7 +1072,9 @@ public final class VideoDepthBroker extends ContentProvider {
                         thumbnailInto(input, thumbBitmap, thumbCanvas, thumbDst, thumbPaint, thumbBuffer);
                         long ageUs = pts - metaState[2];
                         VideoTemporalPropagator.MotionPlan plan = VideoTemporalPropagator.analyze(
-                                refState[0], thumbBuffer, ageUs, flagState[1] && countState[6] >= 0);
+                                refState[0], thumbBuffer, ageUs, flagState[1] && countState[6] >= 0,
+                                subjectRegion[0]);
+                        motionReasons.merge(plan.reason, 1, Integer::sum);
                         int score = plan.globalScore;
                         timeState[0] += System.nanoTime() - tMot0;
 
@@ -1038,15 +1084,13 @@ public final class VideoDepthBroker extends ContentProvider {
                             processedPts.add(pts);
                             countState[3]++;
                             countState[0]++;
-                            countState[1]++;
                             synchronized (VideoDepthBroker.this) {
                                 if (token == activeJobToken.get() && jobId == previewJobId) {
                                     previewPts.add(pts);
                                     previewIndices.add(countState[6]);
                                 }
                             }
-                            stateMachine.progress(jobId, countState[1], totalFrames, countState[2], countState[3] + countState[4], flagState[0]);
-                            if (countState[1] % 12 == 0) Log.i(TAG, "VIDEO_AUTO_PROGRESS " + countState[1] + "/" + totalFrames);
+                            finishFrame.run();
                             return;
                         }
 
@@ -1064,9 +1108,10 @@ public final class VideoDepthBroker extends ContentProvider {
                             encodedMask.setPixels(refState[2], 0, iw, 0, 0, iw, ih);
                             timeState[1] += System.nanoTime() - tProp0;
                             long tEnc0 = System.nanoTime();
-                            byte[] propPng = MaskAlpha.encode(encodedMask);
+                            byte[] propPng = VideoTemporalPropagator.hasUsefulCoverage(refState[2], iw, ih)
+                                    ? MaskAlpha.encode(encodedMask) : null;
                             timeState[3] += System.nanoTime() - tEnc0;
-                            if (propPng.length >= 33 && propPng.length <= VideoMaskPack.MAX_PNG && propPng[25] == 6) {
+                            if (VideoGenerationCheckpoint.isValidMaskPngHeader(propPng, iw, ih, VideoMaskPack.MAX_PNG)) {
                                 String propDigest = DepthStorage.hash(propPng);
                                 Integer propIdx = seen.get(propDigest);
                                 boolean isNewProp = (propIdx == null);
@@ -1078,14 +1123,16 @@ public final class VideoDepthBroker extends ContentProvider {
                                     long tZip0 = System.nanoTime();
                                     entry(zip, "masks/" + propIdx + ".png", propPng);
                                     timeState[4] += System.nanoTime() - tZip0;
-                                    saveCkptMask(ckptMaskDir, propIdx, propPng);
+                                    if (flagState[2] && !saveCkptMask(ckptMaskDir, propIdx, propPng)) {
+                                        flagState[2] = false;
+                                        Log.w(TAG, "VIDEO_CKPT_MASK_WRITE_FAILED index=" + propIdx);
+                                    }
                                 }
                                 timeline.append(pts).append('\t').append(propIdx).append('\n');
                                 ckptFrames.put(pts, propIdx);
                                 processedPts.add(pts);
                                 countState[4]++;
                                 countState[0]++;
-                                countState[1]++;
                                 synchronized (VideoDepthBroker.this) {
                                     if (token == activeJobToken.get() && jobId == previewJobId) {
                                         if (isNewProp && propIdx < MAX_PREVIEW_MASKS && previewBytesUsed + propPng.length <= MAX_PREVIEW_BYTES) {
@@ -1100,10 +1147,13 @@ public final class VideoDepthBroker extends ContentProvider {
                                         previewIndices.add(propIdx);
                                     }
                                 }
-                                stateMachine.progress(jobId, countState[1], totalFrames, countState[2], countState[3] + countState[4], flagState[0]);
-                                if (countState[1] % 12 == 0) Log.i(TAG, "VIDEO_AUTO_PROGRESS " + countState[1] + "/" + totalFrames);
+                                finishFrame.run();
                                 return;
                             }
+                            // The tentative warp failed validation; recycle it before a real detection.
+                            encodedMask.recycle();
+                            encodedMask = null;
+                            motionReasons.merge("warp_rejected", 1, Integer::sum);
                         }
 
                         metaState[1] = VideoFramePolicy.nextIntervalUs(score, VideoFramePolicy.BASE_INTERVAL_US);
@@ -1156,7 +1206,10 @@ public final class VideoDepthBroker extends ContentProvider {
                             long tZip0 = System.nanoTime();
                             entry(zip, "masks/" + index + ".png", png);
                             timeState[4] += System.nanoTime() - tZip0;
-                            saveCkptMask(ckptMaskDir, index, png);
+                            if (flagState[2] && !saveCkptMask(ckptMaskDir, index, png)) {
+                                flagState[2] = false;
+                                Log.w(TAG, "VIDEO_CKPT_MASK_WRITE_FAILED index=" + index);
+                            }
                         }
                         timeline.append(pts).append('\t').append(index).append('\n');
 
@@ -1195,23 +1248,19 @@ public final class VideoDepthBroker extends ContentProvider {
                                 refState[1] = new int[iw * ih];
                             }
                             encodedMask.getPixels(refState[1], 0, iw, 0, 0, iw, ih);
+                            long tRegion = System.nanoTime();
+                            subjectRegion[0] = VideoTemporalPropagator.subjectRegion(refState[1], iw, ih);
+                            timeState[0] += System.nanoTime() - tRegion;
                         } else {
                             refState[1] = null;
+                            subjectRegion[0] = null;
                         }
                         ckptFrames.put(pts, index);
                         processedPts.add(pts);
-                        if (countState[1] > 0 && countState[1] % 12 == 0) {
-                            VideoGenerationCheckpoint.save(
-                                    ckptFile,
-                                    new VideoGenerationCheckpoint.Snapshot(
-                                            ckptKey, countState[2], countState[3], countState[4], countState[5], flagState[0], ckptFrames));
-                        }
                         metaState[2] = pts;
                         countState[6] = index;
                         flagState[1] = useful;
-                        countState[1]++;
-                        stateMachine.progress(jobId, countState[1], totalFrames, countState[2], countState[3] + countState[4], flagState[0]);
-                        if (countState[1] % 12 == 0) Log.i(TAG, "VIDEO_AUTO_PROGRESS " + countState[1] + "/" + totalFrames);
+                        finishFrame.run();
                     } finally {
                         if (encodedMask != null && encodedMask != mask && encodedMask != input && encodedMask != frame)
                             encodedMask.recycle();
@@ -1304,6 +1353,7 @@ public final class VideoDepthBroker extends ContentProvider {
                 long benchTotalMs = (System.nanoTime() - benchStartNs) / 1_000_000L;
                 Runtime rt = Runtime.getRuntime();
                 long usedHeapMb = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L);
+                Log.i(TAG, "VIDEO_MOTION_DECISIONS sha=" + sha.substring(0, 8) + " reasons=" + motionReasons);
                 Log.i(TAG, "VIDEO_GEN_BENCH sha=" + sha.substring(0, Math.min(8, sha.length()))
                         + " decoderBackend=" + benchDecoderBackend
                         + " codec=" + benchCodecName
@@ -1342,19 +1392,26 @@ public final class VideoDepthBroker extends ContentProvider {
         small.getPixels(dest, 0, 64, 0, 0, 64, 64);
     }
 
-    private static void saveCkptMask(File dir, int index, byte[] png) {
-        if (dir == null || png == null) return;
-        if (!dir.exists() && !dir.mkdirs()) return;
+    private static boolean saveCkptMask(File dir, int index, byte[] png) {
+        if (dir == null || png == null) return false;
+        if (!dir.exists() && !dir.mkdirs()) return false;
         File tmp = new File(dir, index + ".tmp");
         File dst = new File(dir, index + ".png");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(png);
-        } catch (IOException ignored) {
+        } catch (IOException | SecurityException ignored) {
             tmp.delete();
-            return;
+            return false;
         }
-        if (dst.exists()) dst.delete();
-        if (!tmp.renameTo(dst)) tmp.delete();
+        try {
+            java.nio.file.Files.move(tmp.toPath(), dst.toPath(),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            return true;
+        } catch (IOException | SecurityException failure) {
+            tmp.delete();
+            return false;
+        }
     }
 
     private static byte[] readCkptMask(File file) {

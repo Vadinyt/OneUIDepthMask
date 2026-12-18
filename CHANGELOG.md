@@ -2,6 +2,13 @@
 
 All notable OneUIDepthMask changes are documented here. Versions are experimental unless explicitly stated otherwise.
 
+## 0.6.0 — diagnostic preview (build 2022)
+
+- Preserve v0.5.9 sequential hardware decoding and the existing startup hook order.
+- Add guarded subject-contour reuse and translation, with motion-reason telemetry and alpha coverage validation.
+- Save coherent checkpoints after every 12 completed frames on all generation paths, allow recovery of interrupted generation markers, and log source duration/rotation before rejection.
+- Add opt-in bounded cold-start stack sampling. Freeze diagnosis and on-device performance/quality validation remain pending.
+
 ## 0.5.0 — performance, stability & lifecycle overhaul (build 2012)
 
 - **BUG-001 (SystemUI/Keyguard):** Gate `VideoPlaybackBridge.install` strictly on main `com.android.systemui` process; guard `KeyguardLifecycleHandler.handleMessage` with `VideoDepthRuntime.isReady()` and run `chain.proceed()` first on wake/off/finish events.

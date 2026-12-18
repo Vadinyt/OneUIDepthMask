@@ -25,7 +25,7 @@ final class VideoTemporalPropagator {
     static final int PROPAGATE_RESIDUAL_MAX = 11;
     static final int PROPAGATE_BLOCK_RESIDUAL_MAX = 22;
     static final double PROPAGATE_MIN_CONFIDENCE = 0.72;
-    static final String ALGO_VERSION = "v059_hybrid_bm4x4";
+    static final String ALGO_VERSION = "v060_subject_guarded";
 
     enum Decision {
         KEYFRAME_DETECT,
@@ -147,6 +147,117 @@ final class VideoTemporalPropagator {
                 bestDy,
                 confidence,
                 maxBlockRes > PROPAGATE_BLOCK_RESIDUAL_MAX ? "occlusion_or_local_motion" : "low_confidence");
+    }
+
+    // Extra conservative subject-guided path. Keep the existing whole-frame scene gate and
+    // shorter refresh interval; never extend the age of the last real ArcSoft keyframe.
+    static final long SUBJECT_MAX_AGE_US = 500_000L;
+    private static final int SUBJECT_MIN_PIXELS = 64;
+    private static final int SUBJECT_PAD = 2;
+
+    /** Project all non-trivial alpha into thumbnail cells, then protect the surrounding contour. */
+    static boolean[] subjectRegion(int[] mask, int width, int height) {
+        if (mask == null || width <= 0 || height <= 0 || (long) width * height != mask.length) return null;
+        boolean[] occupied = new boolean[THUMB_LEN];
+        for (int y = 0; y < height; y++) {
+            int ty = (int) ((long) y * THUMB_SIDE / height);
+            for (int x = 0; x < width; x++) {
+                if ((mask[y * width + x] >>> 24) > 32) {
+                    int tx = (int) ((long) x * THUMB_SIDE / width);
+                    occupied[ty * THUMB_SIDE + tx] = true;
+                }
+            }
+        }
+        boolean[] region = new boolean[THUMB_LEN];
+        int foreground = 0;
+        for (int i = 0; i < THUMB_LEN; i++) {
+            if (!occupied[i]) continue;
+            foreground++;
+            int x = i % THUMB_SIDE, y = i / THUMB_SIDE;
+            for (int yy = Math.max(0, y - SUBJECT_PAD); yy <= Math.min(THUMB_SIDE - 1, y + SUBJECT_PAD); yy++) {
+                java.util.Arrays.fill(region, yy * THUMB_SIDE + Math.max(0, x - SUBJECT_PAD),
+                        yy * THUMB_SIDE + Math.min(THUMB_SIDE - 1, x + SUBJECT_PAD) + 1, true);
+            }
+        }
+        return foreground >= SUBJECT_MIN_PIXELS && foreground < THUMB_LEN * 9 / 10 ? region : null;
+    }
+
+    static MotionPlan analyze(int[] reference, int[] current, long ageUs, boolean referenceUseful,
+                              boolean[] region) {
+        MotionPlan normal = analyze(reference, current, ageUs, referenceUseful);
+        if (normal.decision != Decision.KEYFRAME_DETECT || region == null || region.length != THUMB_LEN
+                || !referenceUseful || ageUs <= 0 || ageUs >= SUBJECT_MAX_AGE_US
+                || normal.globalScore >= SCENE_CHANGE_SCORE) return normal;
+        // Unaligned background may move, but a very strong localized change can signal a new subject.
+        if (VideoFramePolicy.maxBlockMotionScore(reference, current) > 48) return normal;
+        int n = 0;
+        for (boolean included : region) if (included) n++;
+        if (n < SUBJECT_MIN_PIXELS || n >= THUMB_LEN) return normal;
+        int[] points = new int[n];
+        int next = 0;
+        for (int i = 0; i < region.length; i++) if (region[i]) points[next++] = i;
+        RegionScore still = regionScore(reference, current, points, 0, 0);
+        if (still.safe()) {
+            return new MotionPlan(Decision.REUSE_EXACT, normal.globalScore, still.max, still.mean(),
+                    0, 0, 1.0, "subject_static");
+        }
+        RegionScore best = still;
+        int bestDx = 0, bestDy = 0, second = Integer.MAX_VALUE;
+        for (int dy = -SEARCH_RADIUS; dy <= SEARCH_RADIUS; dy++) {
+            for (int dx = -SEARCH_RADIUS; dx <= SEARCH_RADIUS; dx++) {
+                if (dx == 0 && dy == 0) continue;
+                RegionScore candidate = regionScore(reference, current, points, dx, dy);
+                if (candidate.sum < best.sum) {
+                    second = best.sum;
+                    best = candidate;
+                    bestDx = dx; bestDy = dy;
+                } else if (candidate.sum < second) second = candidate.sum;
+            }
+        }
+        // Require unique best translation (reject repeating textures) and a strict contour match.
+        if ((bestDx != 0 || bestDy != 0) && best.safe() && second != Integer.MAX_VALUE
+                && (long) second - best.sum >= 2L * n && (long) still.sum - best.sum >= 2L * n) {
+            return new MotionPlan(Decision.PROPAGATE_SHIFT, normal.globalScore, best.max, best.mean(),
+                    bestDx, bestDy, 1.0 - best.mean() / 48.0, "subject_shift");
+        }
+        return normal;
+    }
+
+    private static final class RegionScore {
+        final int sum, changed, max, count;
+        RegionScore(int sum, int changed, int max, int count) {
+            this.sum = sum; this.changed = changed; this.max = max; this.count = count;
+        }
+        int mean() { return sum / count; }
+        boolean safe() { return sum <= 4L * count && changed * 50L <= count && max <= 32; }
+    }
+
+    private static RegionScore regionScore(int[] ref, int[] cur, int[] points, int dx, int dy) {
+        int sum = 0, changed = 0, max = 0;
+        for (int i : points) {
+            int x = i % THUMB_SIDE + dx, y = i / THUMB_SIDE + dy;
+            // Avoid clipping the subject or accepting less overlap as a better candidate.
+            if (x < 0 || x >= THUMB_SIDE || y < 0 || y >= THUMB_SIDE)
+                return new RegionScore(Integer.MAX_VALUE, points.length, 255, points.length);
+            int d = pixelDelta(ref[i], cur[y * THUMB_SIDE + x]);
+            sum += d;
+            if (d > 16) changed++;
+            max = Math.max(max, d);
+        }
+        return new RegionScore(sum, changed, max, points.length);
+    }
+
+    /** Same coverage gate used for newly detected alpha masks in the broker. */
+    static boolean hasUsefulCoverage(int[] mask, int width, int height) {
+        if (mask == null || width <= 0 || height <= 0 || (long) width * height != mask.length) return false;
+        int covered = 0, sampled = 0;
+        for (int y = 0; y < height; y += 4) {
+            for (int x = 0; x < width; x += 4) {
+                sampled++;
+                if ((mask[y * width + x] >>> 24) > 127) covered++;
+            }
+        }
+        return sampled > 0 && covered < sampled * 0.98 && covered > sampled * 0.005;
     }
 
     /** Scales a thumbnail-space translation vector (64x64) to target mask dimensions (width x height). */
