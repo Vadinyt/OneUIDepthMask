@@ -12,10 +12,14 @@ final class EditorResourceWarmup implements AutoCloseable {
     private volatile boolean closed;
 
     static EditorResourceWarmup start(Loader loader) {
-        return start(loader, null);
+        return start(loader, null, null);
     }
 
     static EditorResourceWarmup start(Loader loader, Provider provider) {
+        return start(loader, provider, null);
+    }
+
+    static EditorResourceWarmup start(Loader loader, Provider provider, Runnable prefetch) {
         if (!started.compareAndSet(false, true)) return null;
         EditorResourceWarmup scope = new EditorResourceWarmup();
         Thread worker = new Thread(() -> {
@@ -23,10 +27,24 @@ final class EditorResourceWarmup implements AutoCloseable {
             scope.load(loader, 0, "com.samsung.android.app.aodservice");
             scope.load(loader, 1, "com.android.systemui");
             if (provider != null && !scope.closed) warmProvider(provider);
+            if (prefetch != null && !scope.closed) runPrefetch(prefetch);
         }, "OneUI-editor-resources");
         worker.setDaemon(true);
         worker.start();
         return scope;
+    }
+
+    static void runPrefetch(Runnable prefetch) {
+        long begin = System.nanoTime();
+        String result;
+        try {
+            prefetch.run();
+            result = "dispatched";
+        } catch (RuntimeException | LinkageError failure) {
+            result = failure.getClass().getSimpleName();
+        }
+        Log.i("OneUIDepthMask", "EDITOR_PREF_WARM result=" + result
+                + " elapsedMs=" + StartupProfiler.formatMs(System.nanoTime() - begin));
     }
 
     // Acquire and release on the worker. Samsung still owns its normal call and result.

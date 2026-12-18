@@ -7,7 +7,7 @@ import argparse, subprocess
 
 EXPECTED='7580179633fb6942f689547d3805fd9241424b08'
 BASE='app/src/main/java/dev/denver/dressroomadvanced'
-NEW=('EditorResourceWarmup.java','VideoFrameMemo.java','VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java','VideoSourceCopy.java','StartupProfiler.java','DexMappingCache.java','VideoSequentialTiming.java', 'VideoSequentialDecoder.java','VideoTemporalPropagator.java','VideoGenerationCheckpoint.java')
+NEW=('EditorResourceWarmup.java','VideoFrameMemo.java','VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java','VideoSourceCopy.java','StartupProfiler.java','DexMappingCache.java','VideoSequentialTiming.java', 'VideoSequentialDecoder.java','VideoTemporalPropagator.java','VideoGenerationCheckpoint.java','WidgetPreferencesCache.java','PluginLookupCache.java','VideoFrameTaskGuard.java')
 
 def replace_once(text,old,new):
     if text.count(old)!=1: raise ValueError(f'Unexpected upstream anchor: {old[:100]!r} ({text.count(old)})')
@@ -241,7 +241,8 @@ def patch_module(s):
                                         != android.content.pm.PackageManager.PERMISSION_GRANTED) return null;
                         return app.getContentResolver().acquireUnstableContentProviderClient(
                                 "com.samsung.android.app.aodservice.provider.LockScreenDataContent");
-                    });
+                    },
+                    () -> WidgetPreferences.prefetchAsync(app, "", LayoutOrientation.current(app)));
         } catch (RuntimeException | LinkageError unavailable) {
             return null;
         }
@@ -706,11 +707,245 @@ def patch_dex_signatures(s):
     )
     return s
 
+def patch_widget_preferences(s):
+    old_hdr = 'final class WidgetPreferences {\n    private WidgetPreferences() {}'
+    new_hdr = """final class WidgetPreferences {
+    private static final WidgetPreferencesCache<Bundle> CACHE =
+            new WidgetPreferencesCache<>(64, 30_000L);
+    private static final java.util.concurrent.atomic.AtomicBoolean OBSERVER_REGISTERED =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private static final android.os.Handler MAIN_HANDLER =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final java.util.concurrent.ThreadPoolExecutor PREF_EXECUTOR =
+            new java.util.concurrent.ThreadPoolExecutor(
+                    1,
+                    1,
+                    15L,
+                    java.util.concurrent.TimeUnit.SECONDS,
+                    new java.util.concurrent.LinkedBlockingQueue<>(8),
+                    r -> {
+                        Thread t = new Thread(r, "OneUI-widget-prefs");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
+    private WidgetPreferences() {}
+
+    static {
+        PREF_EXECUTOR.allowCoreThreadTimeOut(true);
+    }
+
+    private static void ensureObserver(Context context) {
+        if (context == null || !OBSERVER_REGISTERED.compareAndSet(false, true)) return;
+        Context app = context.getApplicationContext();
+        if (app == null) app = context;
+        try {
+            app.getContentResolver().registerContentObserver(
+                    SettingsProvider.URI,
+                    true,
+                    new android.database.ContentObserver(MAIN_HANDLER) {
+                        @Override
+                        public void onChange(boolean selfChange) {
+                            CACHE.invalidateAll();
+                        }
+                    });
+        } catch (RuntimeException | LinkageError unavailable) {
+            OBSERVER_REGISTERED.set(false);
+        }
+    }
+
+    private static Bundle buildQuery(Context context, String scene, int orientation) {
+        Bundle query = new Bundle();
+        query.putString("scene", scene == null ? "" : scene);
+        query.putInt(LayoutOrientation.FIELD, orientation);
+        LayoutOrientation.stamp(context, query);
+        query.putInt("wallpaperId", SettingsBridge.wallpaperId(context, ScreenIdentity.value(query)));
+        query.putInt("legacyWallpaperId", SettingsBridge.wallpaperId(context, 0));
+        return query;
+    }
+
+    private static String cacheKey(Bundle query) {
+        return query.getInt("wallpaperId", -1)
+                + "|" + query.getInt("legacyWallpaperId", -1)
+                + "|" + query.getString("scene", "")
+                + "|" + query.getInt(LayoutOrientation.FIELD, 0)
+                + "|" + ScreenIdentity.value(query);
+    }
+
+    private static Bundle copyBundle(Bundle b) {
+        return b == null ? null : new Bundle(b);
+    }
+
+    static Bundle defaultsStamped(Context context, int orientation) {
+        Bundle result = defaults();
+        Bundle query = new Bundle();
+        query.putInt(LayoutOrientation.FIELD, orientation);
+        LayoutOrientation.stamp(context, query);
+        LayoutOrientation.copy(query, result);
+        return result;
+    }
+
+    static void invalidateCache() {
+        CACHE.invalidateAll();
+    }
+
+    static void prefetchAsync(Context context, String scene, int orientation) {
+        if (context == null) return;
+        Context app = context.getApplicationContext();
+        Context target = app == null ? context : app;
+        ensureObserver(target);
+        try {
+            PREF_EXECUTOR.execute(() -> {
+                try {
+                    read(target, scene == null ? "" : scene, orientation);
+                } catch (RuntimeException | LinkageError ignored) {}
+            });
+        } catch (java.util.concurrent.RejectedExecutionException unavailable) {
+            // Speculative warmup must not displace an editor read or block its caller.
+        }
+    }
+
+    static Bundle readNonBlocking(
+            Context context,
+            String scene,
+            int orientation,
+            java.util.function.Consumer<Bundle> onLoaded) {
+        ensureObserver(context);
+        Bundle query = buildQuery(context, scene, orientation);
+        if (query.getInt("wallpaperId", -1) < 0) return defaultsStamped(context, orientation);
+        String key = cacheKey(query);
+        Bundle cached = CACHE.get(key);
+        if (cached != null && CACHE.isFresh(key)) return copyBundle(cached);
+        if (cached == null
+                && android.os.Looper.getMainLooper() != android.os.Looper.myLooper()) {
+            return read(context, scene, orientation);
+        }
+        Context app = context.getApplicationContext();
+        Context target = app == null ? context : app;
+        CACHE.submitFetch(key, PREF_EXECUTOR, () -> {
+            long epoch = CACHE.beginRead();
+            Bundle fetched = readFromProvider(target, query, key, epoch);
+            if (fetched != null && onLoaded != null) {
+                MAIN_HANDLER.post(() -> CACHE.deliverIfCurrent(copyBundle(fetched), epoch, onLoaded));
+            }
+        });
+        return copyBundle(cached);
+    }
+
+    private static Bundle readFromProvider(Context context, Bundle query, String key, long epoch) {
+        Bundle saved;
+        try {
+            saved = context.getContentResolver().call(SettingsProvider.URI, "readWidgets", null, query);
+        } catch (RuntimeException | LinkageError failure) {
+            return null;
+        }
+        Bundle result = saved == null ? defaults() : clean(DepthStorage.unpack(context, saved));
+        LayoutOrientation.copy(query, result);
+        result.putInt("wallpaperId", query.getInt("wallpaperId", -1));
+        return CACHE.putIfCurrent(key, copyBundle(result), epoch) ? result : null;
+    }"""
+    s = replace_once(s, old_hdr, new_hdr)
+
+    old_read = """    static Bundle read(Context context, String scene, int orientation) {
+        Bundle query = new Bundle();
+        query.putString("scene", scene);
+        query.putInt(LayoutOrientation.FIELD, orientation);
+        LayoutOrientation.stamp(context, query);
+        query.putInt("wallpaperId", SettingsBridge.wallpaperId(context, ScreenIdentity.value(query)));
+        query.putInt("legacyWallpaperId", SettingsBridge.wallpaperId(context, 0));
+        if (query.getInt("wallpaperId", -1) < 0) return defaults();
+        Bundle saved =
+                context.getContentResolver().call(SettingsProvider.URI, "readWidgets", null, query);
+        Bundle result = saved == null ? defaults() : clean(DepthStorage.unpack(context, saved));
+        LayoutOrientation.copy(query, result);
+        result.putInt("wallpaperId", query.getInt("wallpaperId", -1));
+        return result;
+    }"""
+    new_read = """    static Bundle read(Context context, String scene, int orientation) {
+        ensureObserver(context);
+        Bundle query = buildQuery(context, scene, orientation);
+        if (query.getInt("wallpaperId", -1) < 0) return defaults();
+        String key = cacheKey(query);
+        Bundle cached = CACHE.get(key);
+        if (cached != null && CACHE.isFresh(key)) return copyBundle(cached);
+        Bundle fetched = readFromProvider(context, query, key, CACHE.beginRead());
+        if (fetched != null) return copyBundle(fetched);
+        Bundle fallback = CACHE.get(key);
+        return fallback != null ? copyBundle(fallback) : defaultsStamped(context, orientation);
+    }"""
+    s = replace_once(s, old_read, new_read)
+
+    old_commit = """        Bundle result =
+                context.getContentResolver()
+                        .call(
+                                SettingsProvider.URI,
+                                "commitWidgets",
+                                null,
+                                DepthStorage.pack(context, b));
+        if (result == null || !result.getBoolean("saved"))
+            throw new IllegalStateException("Widget settings were not saved");"""
+    new_commit = """        CACHE.invalidateAll();
+        Bundle result =
+                context.getContentResolver()
+                        .call(
+                                SettingsProvider.URI,
+                                "commitWidgets",
+                                null,
+                                DepthStorage.pack(context, b));
+        CACHE.invalidateAll();
+        if (result == null || !result.getBoolean("saved"))
+            throw new IllegalStateException("Widget settings were not saved");"""
+    s = replace_once(s, old_commit, new_commit)
+    return s
+
+def patch_editor_widgets(s):
+    old_settings = """            Bundle previous = layoutDrafts.get(key);
+            draft =
+                    previous == null
+                            ? WidgetPreferences.read(context, current, orientation)
+                            : new Bundle(previous);
+            scene = current;
+            if (previous == null && module.depthProfileInvalid(draft)) {
+                DepthSafety.clearMask(draft);
+                if (draft.getInt("depth") == 1) draft.putInt("depth", 2);
+            }"""
+    new_settings = """            Bundle previous = layoutDrafts.get(key);
+            final String expectedKey = key;
+            if (previous != null) {
+                draft = new Bundle(previous);
+            } else {
+                Bundle cached = WidgetPreferences.readNonBlocking(context, current, orientation, loaded -> {
+                    if (loaded == null || dirty || dirtyLayouts.contains(expectedKey)) return;
+                    if (!current.equals(scene)
+                            || draft == null
+                            || draft.getInt(LayoutOrientation.FIELD) != orientation
+                            || ScreenIdentity.value(draft) != screen) return;
+                    draft = new Bundle(loaded);
+                    if (module.depthProfileInvalid(draft)) {
+                        DepthSafety.clearMask(draft);
+                        if (draft.getInt("depth") == 1) draft.putInt("depth", 2);
+                    }
+                    depthPolicies.clear();
+                    adoptDepthPolicy(draft);
+                    overlayDepthPolicy(draft);
+                    applyPolicy();
+                    applyEffects();
+                });
+                draft = cached != null ? cached : WidgetPreferences.defaultsStamped(context, orientation);
+            }
+            scene = current;
+            if (previous == null && module.depthProfileInvalid(draft)) {
+                DepthSafety.clearMask(draft);
+                if (draft.getInt("depth") == 1) draft.putInt("depth", 2);
+            }"""
+    return replace_once(s, old_settings, new_settings)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('checkout');p.add_argument('--write',action='store_true');a=p.parse_args();root=Path(a.checkout).resolve()
     def git(*args):return subprocess.check_output(['git','-C',str(root),*args],text=True).strip()
     if git('rev-parse','HEAD')!=EXPECTED:raise SystemExit('Wrong upstream revision; no files modified.')
-    base=root/BASE; edits={base/'DressroomModule.java':patch_module,base/'clock/RuntimeClockHooks.java':patch_runtime,base/'depth/DepthEffects.java':patch_depth,base/'clock/NativeClockPanel.java':patch_panel,base/'compat/shared/DexSignatures.java':patch_dex_signatures}; new={base/'depth'/f:Path(__file__).with_name(f) for f in NEW}
+    base=root/BASE; edits={base/'DressroomModule.java':patch_module,base/'clock/RuntimeClockHooks.java':patch_runtime,base/'depth/DepthEffects.java':patch_depth,base/'clock/NativeClockPanel.java':patch_panel,base/'compat/shared/DexSignatures.java':patch_dex_signatures,base/'widget/WidgetPreferences.java':patch_widget_preferences,base/'widget/EditorWidgets.java':patch_editor_widgets}; new={base/'depth'/f:Path(__file__).with_name(f) for f in NEW}
     if any(f.exists() for f in new) or git('status','--porcelain','--',*[str(x.relative_to(root)) for x in [*edits,*new]]):raise SystemExit('Dirty target or patch already applied; no files modified.')
     old={f:f.read_text(encoding='utf-8') for f in edits}; updated={f:edits[f](s) for f,s in old.items()}; additions={f:src.read_text(encoding='utf-8') for f,src in new.items()}
     for f in [*updated,*additions]: print(f.relative_to(root))
