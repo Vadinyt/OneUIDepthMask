@@ -237,7 +237,14 @@ final class StartupProfiler {
      */
     static SlowCreateTrace traceSlowCreate() {
         if (!enabled || !isHookGroupDisabled("trace_slow_create")) return new SlowCreateTrace();
-        return new SlowCreateTrace(Thread.currentThread(), elapsedNanos());
+        return new SlowCreateTrace(Thread.currentThread(), elapsedNanos(), "EDITOR_SLOW_CREATE_SAMPLE",
+                new long[] { 400L, 900L, 1600L, 2500L, 4000L });
+    }
+
+    static SlowCreateTrace traceBeforeDraw() {
+        if (!enabled || !isHookGroupDisabled("trace_slow_create")) return new SlowCreateTrace();
+        return new SlowCreateTrace(Thread.currentThread(), elapsedNanos(), "EDITOR_BEFORE_DRAW_SAMPLE",
+                new long[] { 250L, 600L, 1000L });
     }
 
     private static final class SlowTraceExecutor {
@@ -261,8 +268,8 @@ final class StartupProfiler {
                 new java.util.ArrayList<>();
         private volatile boolean closed;
         private SlowCreateTrace() {}
-        private SlowCreateTrace(Thread target, long beginNs) {
-            for (long delay : new long[] { 400L, 900L, 1600L, 2500L, 4000L }) {
+        private SlowCreateTrace(Thread target, long beginNs, String event, long[] delays) {
+            for (long delay : delays) {
                 pending.add(SlowTraceExecutor.POOL.schedule(() -> {
                     if (closed) return;
                     try {
@@ -273,7 +280,7 @@ final class StartupProfiler {
                             if (i > 0) stack.append(" > ");
                             stack.append(frames[i].getClassName()).append('.').append(frames[i].getMethodName());
                         }
-                        Log.i(TAG, "EDITOR_SLOW_CREATE_SAMPLE elapsedMs=" + formatMs(elapsedNanos() - beginNs)
+                        Log.i(TAG, event + " elapsedMs=" + formatMs(elapsedNanos() - beginNs)
                                 + " state=" + target.getState() + " stack=" + stack);
                     } catch (RuntimeException ignored) {}
                 }, delay, java.util.concurrent.TimeUnit.MILLISECONDS));

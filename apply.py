@@ -199,11 +199,16 @@ def patch_module(s):
                                         final android.view.ViewTreeObserver vto = decor.getViewTreeObserver();
                                         if (vto != null && vto.isAlive()) {
                                             final long launchStart = createStart;
+                                            final long afterCreate = StartupProfiler.elapsedNanos();
+                                            final StartupProfiler.SlowCreateTrace drawTrace = StartupProfiler.traceBeforeDraw();
                                             vto.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
                                                 @Override
                                                 public boolean onPreDraw() {
                                                     android.view.ViewTreeObserver cur = decor.getViewTreeObserver();
                                                     if (cur != null && cur.isAlive()) cur.removeOnPreDrawListener(this);
+                                                    drawTrace.close();
+                                                    StartupProfiler.recordTransitionPhase("createToPreDraw",
+                                                            StartupProfiler.elapsedNanos() - afterCreate);
                                                     StartupProfiler.firstDraw(
                                                             "EditMainActivity",
                                                             StartupProfiler.elapsedNanos() - launchStart);
@@ -228,7 +233,15 @@ def patch_module(s):
                     || StartupProfiler.isHookGroupDisabled("disable_editor_warmup")) return null;
             android.content.Context app = activity.getApplicationContext();
             if (app == null) return null;
-            return EditorResourceWarmup.start(pkg -> app.getPackageManager().getResourcesForApplication(pkg));
+            return EditorResourceWarmup.start(
+                    pkg -> app.getPackageManager().getResourcesForApplication(pkg),
+                    () -> {
+                        if (StartupProfiler.isHookGroupDisabled("disable_aod_connect")
+                                || app.checkSelfPermission("com.samsung.android.app.aodservice.permission.ACCESS_LOCK_SCREEN_DATA")
+                                        != android.content.pm.PackageManager.PERMISSION_GRANTED) return null;
+                        return app.getContentResolver().acquireUnstableContentProviderClient(
+                                "com.samsung.android.app.aodservice.provider.LockScreenDataContent");
+                    });
         } catch (RuntimeException | LinkageError unavailable) {
             return null;
         }
