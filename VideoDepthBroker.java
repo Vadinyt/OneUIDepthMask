@@ -744,6 +744,16 @@ public final class VideoDepthBroker extends ContentProvider {
         return token != activeJobToken.get() || Thread.currentThread().isInterrupted() || mode() != 1;
     }
 
+    private String currentThermalStatus() {
+        if (Build.VERSION.SDK_INT < 29) return "n/a";
+        try {
+            PowerManager pm = getContext().getSystemService(PowerManager.class);
+            return pm == null ? "n/a" : String.valueOf(pm.getCurrentThermalStatus());
+        } catch (RuntimeException ignored) {
+            return "n/a";
+        }
+    }
+
     private void throttleIfHot() {
         if (Build.VERSION.SDK_INT < 29) return;
         try {
@@ -871,6 +881,8 @@ public final class VideoDepthBroker extends ContentProvider {
             final Canvas thumbCanvas = new Canvas(thumbBitmap);
             final Rect thumbDst = new Rect(0, 0, 64, 64);
             final Paint thumbPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+            final FastAlphaPngEncoder fastPng = new FastAlphaPngEncoder();
+            final java.util.HashSet<Long> seenThumbSigs = new java.util.HashSet<>(128);
 
             // Mutable state shared across sequential decoder and fallback path.
             final int[][] refState = new int[3][]; // [0]=thumbRef, [1]=refMaskPixels, [2]=propMaskPixels
@@ -1114,13 +1126,10 @@ public final class VideoDepthBroker extends ContentProvider {
                             int sx = VideoTemporalPropagator.scaleShiftX(plan.shiftThumbX, iw);
                             int sy = VideoTemporalPropagator.scaleShiftY(plan.shiftThumbY, ih);
                             VideoTemporalPropagator.propagateMaskPixels(refState[1], iw, ih, sx, sy, refState[2]);
-                            encodedMask = Bitmap.createBitmap(iw, ih, Bitmap.Config.ARGB_8888);
-                            encodedMask.setHasAlpha(true);
-                            encodedMask.setPixels(refState[2], 0, iw, 0, 0, iw, ih);
                             timeState[1] += System.nanoTime() - tProp0;
                             long tEnc0 = System.nanoTime();
                             byte[] propPng = VideoTemporalPropagator.hasUsefulCoverage(refState[2], iw, ih)
-                                    ? MaskAlpha.encode(encodedMask) : null;
+                                    ? MaskAlpha.encodeRgba(refState[2], iw, ih, fastPng) : null;
                             timeState[3] += System.nanoTime() - tEnc0;
                             if (VideoGenerationCheckpoint.isValidMaskPngHeader(propPng, iw, ih, VideoMaskPack.MAX_PNG)) {
                                 String propDigest = DepthStorage.hash(propPng);
@@ -1161,21 +1170,25 @@ public final class VideoDepthBroker extends ContentProvider {
                                 finishFrame.run();
                                 return;
                             }
-                            // The tentative warp failed validation; recycle it before a real detection.
-                            encodedMask.recycle();
-                            encodedMask = null;
+                            // The tentative warp failed validation; fall through to a real detection.
                             motionReasons.merge("warp_rejected", 1, Integer::sum);
                         }
 
                         metaState[1] = VideoFramePolicy.nextIntervalUs(score, VideoFramePolicy.BASE_INTERVAL_US);
                         long memoStart = System.nanoTime();
-                        input.getPixels(framePixels, 0, iw, 0, 0, iw, ih);
-                        String pixelKey = frameMemo.key(backend, iw, ih, framePixels);
-                        byte[] prior = frameMemo.get(pixelKey);
-                        if (prior != null) mask = BitmapFactory.decodeByteArray(prior, 0, prior.length);
-                        if (mask != null && (mask.getWidth() != iw || mask.getHeight() != ih || !mask.hasAlpha())) {
-                            mask.recycle();
-                            mask = null;
+                        long thumbSig = VideoFrameMemo.thumbSignature(backend, iw, ih, thumbBuffer);
+                        boolean thumbRepeated = !seenThumbSigs.add(thumbSig);
+                        String pixelKey = null;
+                        byte[] prior = null;
+                        if (thumbRepeated && frameMemo.mightMatch(thumbSig)) {
+                            input.getPixels(framePixels, 0, iw, 0, 0, iw, ih);
+                            pixelKey = frameMemo.key(backend, iw, ih, framePixels);
+                            prior = frameMemo.get(pixelKey);
+                            if (prior != null) mask = BitmapFactory.decodeByteArray(prior, 0, prior.length);
+                            if (mask != null && (mask.getWidth() != iw || mask.getHeight() != ih || !mask.hasAlpha())) {
+                                mask.recycle();
+                                mask = null;
+                            }
                         }
                         boolean memoHit = mask != null;
                         memoNs[0] += System.nanoTime() - memoStart;
@@ -1189,7 +1202,7 @@ public final class VideoDepthBroker extends ContentProvider {
                             mask = MaskAlpha.detect(detector, input, "video frame");
                             timeState[2] += System.nanoTime() - tDet0;
                         }
-                        boolean useful = mask != null && !MaskAlpha.bounds(mask).isEmpty();
+                        boolean useful = mask != null;
                         if (useful && mask.getWidth() == iw && mask.getHeight() == ih && mask.hasAlpha()) {
                             encodedMask = mask;
                         } else {
@@ -1201,28 +1214,36 @@ public final class VideoDepthBroker extends ContentProvider {
                             }
                         }
 
+                        // v0.6.6: Single-pass pixel extraction into refState[1] for bounds/coverage/encode/propagation.
+                        if (refState[1] == null || refState[1].length != iw * ih) {
+                            refState[1] = new int[iw * ih];
+                        }
                         if (useful) {
-                            int covered = 0, sampled = 0;
-                            for (int y = 0; y < ih; y += 4) {
-                                encodedMask.getPixels(rowBuffer, 0, iw, 0, y, iw, 1);
-                                for (int x = 0; x < iw; x += 4) {
-                                    sampled++;
-                                    if ((rowBuffer[x] >>> 24) > 127) covered++;
-                                }
-                            }
-                            if (sampled > 0 && covered < sampled * 0.98 && covered > sampled * 0.005) countState[0]++;
-                            else {
-                                encodedMask.eraseColor(Color.TRANSPARENT);
+                            encodedMask.getPixels(refState[1], 0, iw, 0, 0, iw, ih);
+                            if (VideoTemporalPropagator.hasUsefulCoverage(refState[1], iw, ih)) {
+                                countState[0]++;
+                            } else {
+                                java.util.Arrays.fill(refState[1], 0);
                                 useful = false;
                             }
+                        } else {
+                            java.util.Arrays.fill(refState[1], 0);
                         }
 
                         long tEnc0 = System.nanoTime();
-                        byte[] png = memoHit && useful ? prior : MaskAlpha.encode(encodedMask);
+                        byte[] png = memoHit && useful ? prior : MaskAlpha.encodeRgba(refState[1], iw, ih, fastPng);
                         timeState[3] += System.nanoTime() - tEnc0;
                         if (png.length < 33 || png.length > VideoMaskPack.MAX_PNG || png[25] != 6)
                             throw new IOException("Invalid alpha PNG");
-                        if (useful && !memoHit) frameMemo.put(pixelKey, png);
+                        if (useful && !memoHit && thumbRepeated) {
+                            long memoPutStart = System.nanoTime();
+                            if (pixelKey == null) {
+                                input.getPixels(framePixels, 0, iw, 0, 0, iw, ih);
+                                pixelKey = frameMemo.key(backend, iw, ih, framePixels);
+                            }
+                            frameMemo.put(pixelKey, png, thumbSig);
+                            memoNs[0] += System.nanoTime() - memoPutStart;
+                        }
                         String digest = DepthStorage.hash(png);
                         Integer index = seen.get(digest);
                         boolean isNewMask = (index == null);
@@ -1271,11 +1292,7 @@ public final class VideoDepthBroker extends ContentProvider {
 
                         if (refState[0] == null) refState[0] = new int[4096];
                         System.arraycopy(thumbBuffer, 0, refState[0], 0, 4096);
-                        if (useful && encodedMask != null) {
-                            if (refState[1] == null || refState[1].length != iw * ih) {
-                                refState[1] = new int[iw * ih];
-                            }
-                            encodedMask.getPixels(refState[1], 0, iw, 0, 0, iw, ih);
+                        if (useful && refState[1] != null) {
                             long tRegion = System.nanoTime();
                             subjectRegion[0] = VideoTemporalPropagator.subjectRegion(refState[1], iw, ih);
                             timeState[0] += System.nanoTime() - tRegion;
@@ -1389,7 +1406,9 @@ public final class VideoDepthBroker extends ContentProvider {
                         + " decoderInitMs=" + (benchDecoderInitNs / 1_000_000L)
                         + " decodeMs=" + (benchDecodeNs / 1_000_000L)
                         + " memoHits=" + memoHits[0] + " memoMs=" + memoNs[0] / 1_000_000L
-                        + " detectorInitMs=n/a"
+                        + " detectorBackend=" + ObjectCaptureBackend.lastBackendName()
+                        + " detectorInitMs=" + (ObjectCaptureBackend.lastInitTimeNs() >= 0L
+                                ? String.valueOf(ObjectCaptureBackend.lastInitTimeNs() / 1_000_000L) : "n/a")
                         + " detectMs=" + (benchDetectNs / 1_000_000L)
                         + " motionMs=" + (benchMotionNs / 1_000_000L)
                         + " propagateMs=" + (benchPropagateNs / 1_000_000L)
@@ -1405,9 +1424,10 @@ public final class VideoDepthBroker extends ContentProvider {
                         + " frames=" + selected.size()
                         + " unique=" + seen.size()
                         + " usedHeapMb=" + usedHeapMb
-                        + " thermalStatus=n/a"
+                        + " thermalStatus=" + currentThermalStatus()
                         + " checkpoint=" + benchCheckpointStatus);
             } finally {
+                fastPng.close();
                 thumbBitmap.recycle();
             }
         } finally {

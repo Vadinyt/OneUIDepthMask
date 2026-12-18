@@ -25,7 +25,7 @@ final class VideoTemporalPropagator {
     static final int PROPAGATE_RESIDUAL_MAX = 11;
     static final int PROPAGATE_BLOCK_RESIDUAL_MAX = 22;
     static final double PROPAGATE_MIN_CONFIDENCE = 0.72;
-    static final String ALGO_VERSION = "v061_contour";
+    static final String ALGO_VERSION = "v066_zero_shift";
 
     enum Decision {
         KEYFRAME_DETECT,
@@ -136,6 +136,26 @@ final class VideoTemporalPropagator {
                     bestDy,
                     confidence,
                     "coherent_shift");
+        }
+
+        // v0.6.6: When the winning global shift is (0, 0) and every block stays coherent with
+        // low shimmer residual, reuse the last real keyframe instead of falling through to
+        // low_confidence and paying a full ~433 ms ArcSoft detection. Never weakens occlusion,
+        // scene-cut, or max_age gates.
+        if (!nonZeroShift
+                && globalScore <= 10
+                && meanRes <= 8
+                && maxBlockRes <= 18
+                && confidence >= 0.875) {
+            return new MotionPlan(
+                    Decision.REUSE_EXACT,
+                    globalScore,
+                    maxBlockRes,
+                    meanRes,
+                    0,
+                    0,
+                    confidence,
+                    "zero_shift_coherent");
         }
 
         return new MotionPlan(
