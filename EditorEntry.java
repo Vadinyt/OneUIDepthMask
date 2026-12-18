@@ -8,6 +8,7 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.View;
+import android.view.Choreographer;
 import android.view.ViewTreeObserver;
 import android.view.animation.PathInterpolator;
 
@@ -48,7 +49,11 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
     private final KeyguardManager keyguard;
     private final int orientation;
     private final long armed = SystemClock.uptimeMillis();
-    private final ValueAnimator motion = ValueAnimator.ofFloat(0f, 1f);
+    private final Choreographer.FrameCallback step = this::onFrame;
+    private final PathInterpolator ease = new PathInterpolator(.25f,.45f,.34f,1f);
+    private long previousNs;
+    private float progress, durationScale;
+    private long startedAt;
     private final ViewTreeObserver.OnDrawListener draws = () -> countDraw();
     private int frames;
     private boolean done, started;
@@ -109,23 +114,34 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
                     if (!allowed() || view.getAnimation() != null) { finish("policy"); return; }
                     started = true;
                     view.removeCallbacks(timeout);
-                    view.postDelayed(timeout, 2000);
+                    durationScale = ValueAnimator.getDurationScale();
+                    if (!(durationScale > 0f)) { finish("disabled"); return; }
+                    startedAt = SystemClock.uptimeMillis();
+                    view.postDelayed(timeout, (long)(EditorEntryPolicy.DURATION_MS * durationScale) + 650);
                     view.getViewTreeObserver().addOnDrawListener(draws);
                     Log.i(TAG, "EDITOR_ENTRY_BEGIN waitMs=" + wait + " focus=true");
-                    motion.setInterpolator(new PathInterpolator(.18f,.76f,.24f,1f));
-                    motion.setDuration(EditorEntryPolicy.DURATION_MS);
-                    motion.addUpdateListener(anim -> {
-                        if (!valid() || !view.hasWindowFocus()) { finish("interrupted"); return; }
-                        set(anim.getAnimatedFraction());
-                    });
-                    motion.addListener(new android.animation.AnimatorListenerAdapter() {
-                        @Override public void onAnimationEnd(android.animation.Animator a) { finish("end"); }
-                    });
                     set(0f);
-                    motion.start();
+                    Choreographer.getInstance().postFrameCallback(step);
                 }
             }
         } catch (Throwable err) { finish("error"); }
+    }
+
+    private void onFrame(long frameNs) {
+        if (done) return;
+        try {
+            if (!valid() || !view.hasWindowFocus() || !ValueAnimator.areAnimatorsEnabled()) {
+                finish("interrupted");
+                return;
+            }
+            if (previousNs != 0) {
+                progress = EditorEntryPolicy.advance(progress, (frameNs-previousNs)/1_000_000L, durationScale);
+                set(ease.getInterpolation(progress));
+            }
+            previousNs = frameNs;
+            if (progress >= 1f) finish("end");
+            else Choreographer.getInstance().postFrameCallback(step);
+        } catch (RuntimeException error) { finish("frame_error"); }
     }
 
     private void countDraw() { if (started && !done) frames++; }
@@ -146,12 +162,11 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
             observer.removeOnWindowFocusChangeListener(focusListener);
             if (started) observer.removeOnDrawListener(draws);
         }
-        motion.removeAllUpdateListeners();
-        motion.removeAllListeners();
-        if (motion.isStarted()) motion.cancel();
+        if (started) Choreographer.getInstance().removeFrameCallback(step);
         if (started && view.getScaleX() == ownScale) view.setScaleX(1f);
         if (started && view.getScaleY() == ownScale) view.setScaleY(1f);
         Log.i(TAG, "EDITOR_ENTRY_FINISH reason=" + reason + " draws=" + frames
+                + " motionMs=" + (startedAt == 0 ? 0 : SystemClock.uptimeMillis()-startedAt)
                 + " totalMs=" + (SystemClock.uptimeMillis()-armed));
     }
 

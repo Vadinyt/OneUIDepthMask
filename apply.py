@@ -14,6 +14,10 @@ def replace_once(text,old,new):
     return text.replace(old,new,1)
 
 def patch_module(s):
+    # This fork has its own signing key and release stream. Never offer an upstream APK.
+    s=replace_once(s,'                                        android.app.Activity activity =\n                                                (android.app.Activity) chain.getThisObject();\n                                        activity.getWindow().getDecorView().postDelayed(\n                                                () -> UpdatePrompt.check(activity), 500);\n','')
+    s=replace_once(s,'                                        UpdatePrompt.close((android.app.Activity) chain.getThisObject());\n','')
+    if 'UpdatePrompt.' in s: raise ValueError('Unexpected upstream update prompt call')
     old='public void onPackageReady(PackageReadyParam param) {\n        if (!PlatformGate.supported()) return;'
     s=replace_once(s,old,old+'''
         if (StartupProfiler.isHookGroupDisabled("disable_all_hooks")) return;

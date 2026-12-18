@@ -231,12 +231,20 @@ final class StartupProfiler {
     }
 
     /**
-     * Opt-in bounded stack sampling of the existing onCreate invocation only.
-     * Disabled by default: no worker, lifecycle hook, or async provider initialization.
+     * Sample only prolonged first launch stalls by default on this diagnostic build.
+     * debug.oneuidm.disable_stall_trace disables the first-launch probe.
      * Enable with debug.oneuidm.trace_slow_create=true before reproducing a cold launch.
      */
+    private static final java.util.concurrent.atomic.AtomicBoolean firstCreate =
+            new java.util.concurrent.atomic.AtomicBoolean(true);
     static SlowCreateTrace traceSlowCreate() {
-        if (!enabled || !isHookGroupDisabled("trace_slow_create")) return new SlowCreateTrace();
+        if (!enabled) return new SlowCreateTrace();
+        boolean first = firstCreate.getAndSet(false);
+        if (!isHookGroupDisabled("trace_slow_create")) {
+            if (!first || isHookGroupDisabled("disable_stall_trace")) return new SlowCreateTrace();
+            return new SlowCreateTrace(Thread.currentThread(), elapsedNanos(), "EDITOR_SLOW_CREATE_SAMPLE",
+                    new long[] { 1800L, 3200L, 4600L });
+        }
         return new SlowCreateTrace(Thread.currentThread(), elapsedNanos(), "EDITOR_SLOW_CREATE_SAMPLE",
                 new long[] { 400L, 900L, 1600L, 2500L, 4000L });
     }

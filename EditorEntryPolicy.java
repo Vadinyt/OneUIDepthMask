@@ -14,8 +14,15 @@ final class EditorEntryPolicy {
         return "com.samsung.systemui.lockstar".equals(pkg) && sinceStart >= 0 && sinceStart < 6000;
     }
 
+    // Bound a single visual step during startup stalls. A separate deadline limits total duration.
+    static float advance(float previous, long deltaMs, float durationScale) {
+        if (!(durationScale > 0f)) return 1f;
+        float step = Math.max(0L, deltaMs) / (DURATION_MS * durationScale);
+        return Math.min(1f, previous + Math.min(.09f, step));
+    }
+
     static float scale(float fraction) {
-        return 1f + .055f * (1f - Math.max(0f, Math.min(1f, fraction)));
+        return 1f + .085f * (1f - Math.max(0f, Math.min(1f, fraction)));
     }
 
     private EditorEntryPolicy() {}
