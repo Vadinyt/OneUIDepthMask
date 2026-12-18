@@ -1,8 +1,8 @@
 package dev.denver.dressroomadvanced;
 
 final class EditorEntryPolicy {
-    static final long WAIT_MS = 850;
-    static final int DURATION_MS = 330;
+    static final long WAIT_MS = 1500;
+    static final int DURATION_MS = 300;
     enum Action { WAIT, BEGIN, CANCEL }
 
     static Action decide(long age, boolean focused, boolean unlocked, boolean valid) {
@@ -15,7 +15,7 @@ final class EditorEntryPolicy {
     }
 
     static float scale(float fraction) {
-        return 1f + .075f * (1f - Math.max(0f, Math.min(1f, fraction)));
+        return 1f + .055f * (1f - Math.max(0f, Math.min(1f, fraction)));
     }
 
     private EditorEntryPolicy() {}

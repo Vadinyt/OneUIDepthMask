@@ -3,7 +3,6 @@ package dev.denver.dressroomadvanced;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.KeyguardManager;
-import android.content.Context;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
@@ -11,79 +10,24 @@ import android.util.Log;
 import android.view.View;
 import android.view.ViewTreeObserver;
 import android.view.animation.PathInterpolator;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Scoped to a fresh lock editor launch. Never touches the keyguard, wallpaper or window flags. */
 final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
     private static final String TAG = "OneUIDepthMask";
-    private static final AtomicBoolean busy = new AtomicBoolean();
-    private static volatile long launch = -1;
-    private static final String[] TYPES = {
-        "com.samsung.systemui.lockstar.presentation.lifecycle.PluginLifecycleOwner",
-        "androidx.lifecycle.LifecycleRegistry", "androidx.lifecycle.Lifecycle$State",
-        "androidx.lifecycle.LifecycleOwner", "androidx.lifecycle.LifecycleObserver",
-        "kotlinx.coroutines.internal.ThreadContextKt", "kotlinx.coroutines.internal.DispatchedContinuation",
-        "kotlinx.coroutines.CoroutineDispatcher", "kotlinx.coroutines.flow.internal.SafeCollector",
-        "kotlinx.coroutines.flow.internal.SafeCollector_commonKt", "kotlinx.coroutines.flow.SafeFlow"
-    };
-
-    static void install(DressroomModule module, ClassLoader host) {
-        try {
-            Class<?> type = Class.forName("com.samsung.android.sdk.lockeditor.support.manager.PluginManager$PluginContext", false, host);
-            module.hook(type.getDeclaredConstructor(Context.class, ClassLoader.class))
-                    .setId("oneuidm.v068-plugin-warm").intercept(chain -> {
-                Object result = chain.proceed();
-                try {
-                    long start = launch;
-                    if (start >= 0 && chain.getArg(0) instanceof Context context
-                            && chain.getArg(1) instanceof ClassLoader loader
-                            && EditorEntryPolicy.plugin(context.getPackageName(), SystemClock.uptimeMillis()-start)
-                            && !StartupProfiler.isHookGroupDisabled("disable_plugin_warm")
-                            && busy.compareAndSet(false, true)) {
-                        try {
-                            Thread worker = new Thread(() -> warm(loader, start), "OneUI-LockStar-warm");
-                            worker.setDaemon(true);
-                            worker.start();
-                        } catch (Throwable failure) { busy.set(false); }
-                    }
-                } catch (Throwable ignored) {}
-                return result;
-            });
-        } catch (Throwable err) { Log.i(TAG, "EDITOR_PLUGIN_WARM unavailable=" + err.getClass().getSimpleName()); }
-    }
-
-    private static void warm(ClassLoader loader, long token) {
-        long begin = SystemClock.uptimeMillis();
-        int loaded = 0;
-        try {
-            for (String name : TYPES) {
-                if (launch != token || SystemClock.uptimeMillis()-begin > 180) break;
-                try {
-                    Class.forName(name, false, loader);
-                    loaded++;
-                } catch (ClassNotFoundException | LinkageError | RuntimeException ignored) {}
-            }
-        } finally {
-            busy.set(false);
-            Log.i(TAG,"EDITOR_PLUGIN_WARM loaded=" + loaded + " ms=" + (SystemClock.uptimeMillis()-begin));
-        }
-    }
-
     static long begin(Activity a, boolean restored) {
-        launch = -1;
+
         try {
             if (!restored && a.getIntent() != null
                     && EditorTransitionPolicy.EDIT_MAIN_ACTIVITY.equals(a.getClass().getName())
                     && EditorTransitionPolicy.EDITOR_PACKAGE.equals(a.getPackageName())
                     && EditorTransitionPolicy.shouldInstrumentIntent(a.getIntent().getAction(), a.getIntent().getPackage()))
-                launch = SystemClock.uptimeMillis();
+                return SystemClock.uptimeMillis();
         } catch (RuntimeException ignored) {}
-        return launch;
+        return -1;
     }
 
     static void firstPreDraw(Activity a, long token) {
-        if (token != launch) return;
-        launch = -1;
+
         try {
             if (token < 0 || SystemClock.uptimeMillis()-token > 10000
                     || StartupProfiler.isHookGroupDisabled("disable_editor_transition")) return;
@@ -109,7 +53,14 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
     private int frames;
     private boolean done, started;
     private float ownScale = 1f;
-    private final Runnable timeout = () -> finish("timeout");
+    private final Runnable timeout = () -> finish(started ? "animation_timeout" : "focus_timeout");
+    private final ViewTreeObserver.OnWindowFocusChangeListener focusListener = this::focusChanged;
+
+    private void focusChanged(boolean focused) {
+        if (done) return;
+        if (!focused && started) finish("focus_lost");
+        else if (focused && !started) run();
+    }
 
     private EditorEntry(Activity a, View root) {
         activity = a;
@@ -135,12 +86,11 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
 
     private void arm() {
         try {
-            if (!allowed() || !valid()) { finish("policy"); return; }
+            if (!valid()) { finish("invalid"); return; }
             view.addOnAttachStateChangeListener(this);
-            view.getViewTreeObserver().addOnDrawListener(draws);
-            view.postDelayed(timeout, EditorEntryPolicy.WAIT_MS + 1500);
-            set(0f);
-            view.postOnAnimation(this);
+            view.getViewTreeObserver().addOnWindowFocusChangeListener(focusListener);
+            view.postDelayed(timeout, EditorEntryPolicy.WAIT_MS);
+            if (view.hasWindowFocus()) run();
         } catch (Throwable err) { finish("arm_error"); }
     }
 
@@ -149,14 +99,19 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
         try {
             long wait = SystemClock.uptimeMillis()-armed;
             boolean focus = view.hasWindowFocus();
-            boolean unlocked = focus && !keyguard.isKeyguardLocked() && !keyguard.isDeviceLocked();
+            boolean unlocked = focus && keyguard != null && !keyguard.isDeviceLocked();
             switch (EditorEntryPolicy.decide(wait, focus, unlocked, valid())) {
-                case WAIT -> view.postOnAnimation(this);
-                case CANCEL -> finish("no_handoff");
+                case WAIT -> {
+                    if (focus) finish("device_locked");
+                }
+                case CANCEL -> finish("invalid_or_expired");
                 case BEGIN -> {
-                    if (!allowed()) { finish("policy"); return; }
+                    if (!allowed() || view.getAnimation() != null) { finish("policy"); return; }
                     started = true;
-                    Log.i(TAG, "EDITOR_ENTRY_BEGIN waitMs=" + wait);
+                    view.removeCallbacks(timeout);
+                    view.postDelayed(timeout, 2000);
+                    view.getViewTreeObserver().addOnDrawListener(draws);
+                    Log.i(TAG, "EDITOR_ENTRY_BEGIN waitMs=" + wait + " focus=true");
                     motion.setInterpolator(new PathInterpolator(.18f,.76f,.24f,1f));
                     motion.setDuration(EditorEntryPolicy.DURATION_MS);
                     motion.addUpdateListener(anim -> {
@@ -166,6 +121,7 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
                     motion.addListener(new android.animation.AnimatorListenerAdapter() {
                         @Override public void onAnimationEnd(android.animation.Animator a) { finish("end"); }
                     });
+                    set(0f);
                     motion.start();
                 }
             }
@@ -186,12 +142,15 @@ final class EditorEntry implements View.OnAttachStateChangeListener, Runnable {
         view.removeCallbacks(timeout);
         view.removeOnAttachStateChangeListener(this);
         ViewTreeObserver observer = view.getViewTreeObserver();
-        if (observer.isAlive()) observer.removeOnDrawListener(draws);
+        if (observer.isAlive()) {
+            observer.removeOnWindowFocusChangeListener(focusListener);
+            if (started) observer.removeOnDrawListener(draws);
+        }
         motion.removeAllUpdateListeners();
         motion.removeAllListeners();
         if (motion.isStarted()) motion.cancel();
-        if (view.getScaleX() == ownScale) view.setScaleX(1f);
-        if (view.getScaleY() == ownScale) view.setScaleY(1f);
+        if (started && view.getScaleX() == ownScale) view.setScaleX(1f);
+        if (started && view.getScaleY() == ownScale) view.setScaleY(1f);
         Log.i(TAG, "EDITOR_ENTRY_FINISH reason=" + reason + " draws=" + frames
                 + " totalMs=" + (SystemClock.uptimeMillis()-armed));
     }

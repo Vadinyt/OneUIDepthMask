@@ -174,7 +174,6 @@ def patch_module(s):
                     Class<?> editAct = Class.forName(
                             "com.samsung.android.app.dressroom.presentation.preview.activity.EditMainActivity",
                             false, loader);
-                    EditorEntry.install(this, loader);
                     Method onCreate = editAct.getDeclaredMethod("onCreate", android.os.Bundle.class);
                     record(hook(onCreate)
                             .setId("dressroom-advanced.v055-editor-timing")
@@ -210,12 +209,12 @@ def patch_module(s):
                                                     android.view.ViewTreeObserver cur = decor.getViewTreeObserver();
                                                     if (cur != null && cur.isAlive()) cur.removeOnPreDrawListener(this);
                                                     drawTrace.close();
-                                                    EditorEntry.firstPreDraw(activity, entryToken);
                                                     StartupProfiler.recordTransitionPhase("createToPreDraw",
                                                             StartupProfiler.elapsedNanos() - afterCreate);
                                                     StartupProfiler.firstDraw(
                                                             "EditMainActivity",
                                                             StartupProfiler.elapsedNanos() - launchStart);
+                                                    EditorEntry.firstPreDraw(activity, entryToken);
                                                     return true;
                                                 }
                                             });
