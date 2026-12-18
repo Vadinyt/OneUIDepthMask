@@ -7,7 +7,7 @@ import argparse, subprocess
 
 EXPECTED='7580179633fb6942f689547d3805fd9241424b08'
 BASE='app/src/main/java/dev/denver/dressroomadvanced'
-NEW=('VideoFrameMemo.java','VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java','VideoSourceCopy.java','StartupProfiler.java','DexMappingCache.java','VideoSequentialTiming.java', 'VideoSequentialDecoder.java','VideoTemporalPropagator.java','VideoGenerationCheckpoint.java')
+NEW=('EditorResourceWarmup.java','VideoFrameMemo.java','VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java','VideoSourceCopy.java','StartupProfiler.java','DexMappingCache.java','VideoSequentialTiming.java', 'VideoSequentialDecoder.java','VideoTemporalPropagator.java','VideoGenerationCheckpoint.java')
 
 def replace_once(text,old,new):
     if text.count(old)!=1: raise ValueError(f'Unexpected upstream anchor: {old[:100]!r} ({text.count(old)})')
@@ -185,7 +185,8 @@ def patch_module(s):
                                 long createStart = StartupProfiler.elapsedNanos();
                                 long createCpuStart = StartupProfiler.threadCpuNanos();
                                 Object res;
-                                try (StartupProfiler.SlowCreateTrace _trace = StartupProfiler.traceSlowCreate()) {
+                                try (StartupProfiler.SlowCreateTrace _trace = StartupProfiler.traceSlowCreate();
+                                     EditorResourceWarmup _warm = warmEditorResources(self)) {
                                     res = chain.proceed();
                                 }
                                 long createElapsed = StartupProfiler.elapsedNanos() - createStart;
@@ -216,6 +217,24 @@ def patch_module(s):
                             }));
                 } catch (Throwable ignored) {}'''
     )
+    s=s.rstrip()
+    if not s.endswith('}'): raise ValueError('Unexpected module ending')
+    s=s[:-1]+'''
+    private static EditorResourceWarmup warmEditorResources(Object self) {
+        try {
+            if (!(self instanceof android.app.Activity activity)
+                    || activity.getIntent() == null
+                    || !"com.samsung.dressroom.intent.action.SHOW_LOCK_EDITOR".equals(activity.getIntent().getAction())
+                    || StartupProfiler.isHookGroupDisabled("disable_editor_warmup")) return null;
+            android.content.Context app = activity.getApplicationContext();
+            if (app == null) return null;
+            return EditorResourceWarmup.start(pkg -> app.getPackageManager().getResourcesForApplication(pkg));
+        } catch (RuntimeException | LinkageError unavailable) {
+            return null;
+        }
+    }
+}
+'''
     return s
 
 def patch_runtime(s):
