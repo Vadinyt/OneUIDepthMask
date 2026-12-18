@@ -61,3 +61,11 @@ Based on 60a8318b. Same APK identity and signing configuration. Cold launch reso
 One interrupted pre-checkpoint attempt can restart automatically. A second interruption before a checkpoint needs manual retry. Valid checkpoint recovery and explicit cancellation are preserved. Incomplete v0.6.0 checkpoints are invalidated by the new algorithm version. Complete packs remain usable.
 
 An 8 MiB in-process memo reuses detected masks on identical ARGB inference pixels, dimensions and detector class only. Re-encoded or differently sampled frames can miss. Each output keeps its actual source identity and timing. Check memoHits and memoMs. A short contour check permits limited interior changes for up to 300 ms. Test moving hands, occlusions, hair, cuts, trimmed clips and application after interrupted generation. No device speed or visual fidelity guarantee. Rollback by rebuilding 60a8318b with a higher versionCode and the same signing identity.
+
+## v0.6.2 startup rollback (2024)
+Restore EditorVideoDepthBridge.java byte for byte from v0.6.0 (60a8318b).
+Remove the extra prewarm thread and the two clock timing interceptors even when
+debug.oneuidm.trace_slow_create is enabled. Retain the v0.6.0 optional stack sampler,
+unchanged Samsung join, video engine, recovery and memo from v0.6.1. No AOD APK changes.
+Check repeated cold launches from lock screen for a launcher flash, time to first
+pre-draw, and normal clock/widget functionality. No claim of device resolution.

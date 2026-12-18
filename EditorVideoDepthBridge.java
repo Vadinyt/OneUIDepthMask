@@ -151,66 +151,9 @@ final class EditorVideoDepthBridge {
             });
 
             Log.i(TAG, "EDITOR_VIDEO_BRIDGE_BOUND");
-            if (VideoAutoGeometry.supportedDevice()) {
-                if (StartupProfiler.isHookGroupDisabled("trace_slow_create")) {
-                    traceClock(module, loader, "p8.a", "d", "dc.p", "wait_and_resume");
-                    traceClock(module, loader, "com.samsung.android.clockpack.plugins.clock.ClockManager",
-                            "initClockProvider", "void", "provider_init");
-                }
-                if (!StartupProfiler.isHookGroupDisabled("disable_clock_prewarm")) {
-                    CLOCK_WARM.execute(() -> warmClockClasses(loader));
-                }
-            }
         } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailableError) {
             available = false;
             Log.i(TAG, "EDITOR_VIDEO_BRIDGE_UNAVAILABLE " + unavailableError.getClass().getSimpleName());
-        }
-    }
-
-    // Install runs once in the main Dressroom process. Never construct another ClockManager.
-    private static final java.util.concurrent.Executor CLOCK_WARM = command -> {
-        try {
-            Thread worker = new Thread(command, "OneUI-clock-classes");
-            worker.setDaemon(true);
-            worker.start();
-        } catch (RuntimeException ignored) {}
-    };
-
-    private static void warmClockClasses(ClassLoader loader) {
-        long start = System.nanoTime();
-        int loaded = 0;
-        for (String name : new String[] {
-                "com.samsung.android.clockpack.plugins.clock.ClockManager",
-                "com.samsung.android.clockpack.plugins.clock.ClockProvider",
-                "com.samsung.android.clockpack.plugins.Plugin" }) {
-            try {
-                Class.forName(name, false, loader);
-                loaded++;
-            } catch (ClassNotFoundException | LinkageError | RuntimeException ignored) {}
-        }
-        Log.i(TAG, "EDITOR_CLOCK_PREWARM loaded=" + loaded + " elapsedMs="
-                + StartupProfiler.formatMs(System.nanoTime() - start));
-    }
-
-    private static void traceClock(XposedModule module, ClassLoader loader, String owner,
-                                   String methodName, String resultType, String phase) {
-        try {
-            Method method = Class.forName(owner, false, loader).getDeclaredMethod(methodName);
-            if (!method.getReturnType().getName().equals(resultType)
-                    || java.lang.reflect.Modifier.isStatic(method.getModifiers())) return;
-            module.hook(method).setId("oneuidepth.clock." + phase).intercept(chain -> {
-                long start = System.nanoTime();
-                try {
-                    return chain.proceed();
-                } finally {
-                    if (StartupProfiler.isHookGroupDisabled("trace_slow_create"))
-                        Log.i(TAG, "EDITOR_CLOCK_PHASE phase=" + phase + " elapsedMs="
-                                + StartupProfiler.formatMs(System.nanoTime() - start)
-                                + " main=" + (Looper.myLooper() == Looper.getMainLooper()));
-                }
-            });
-        } catch (ReflectiveOperationException | RuntimeException | LinkageError unavailable) {
-            Log.i(TAG, "EDITOR_CLOCK_TRACE_SKIPPED phase=" + phase);
         }
     }
 
