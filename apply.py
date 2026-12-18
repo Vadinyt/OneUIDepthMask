@@ -7,7 +7,7 @@ import argparse, subprocess
 
 EXPECTED='7580179633fb6942f689547d3805fd9241424b08'
 BASE='app/src/main/java/dev/denver/dressroomadvanced'
-NEW=('FastAlphaPngEncoder.java','EditorResourceWarmup.java','VideoFrameMemo.java','VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java','VideoSourceCopy.java','StartupProfiler.java','DexMappingCache.java','VideoSequentialTiming.java', 'VideoSequentialDecoder.java','VideoTemporalPropagator.java','VideoGenerationCheckpoint.java','WidgetPreferencesCache.java','PluginLookupCache.java','VideoFrameTaskGuard.java')
+NEW=('EditorTransitionBridge.java','EditorTransitionPolicy.java','FastAlphaPngEncoder.java','EditorResourceWarmup.java','VideoFrameMemo.java','VideoMaskTimeline.java','VideoPlaybackBridge.java','VideoMaskPack.java','VideoDepthRuntime.java','VideoDepthBroker.java','VideoAutoClient.java','VideoAutoGeometry.java','VideoAutoGeometryMath.java','VideoFramePolicy.java','VideoDepthProgressRow.java','VideoWakePolicy.java','VideoGenerationState.java','VideoDepthEditorController.java','EditorVideoDepthBridge.java','VideoSourceCopy.java','StartupProfiler.java','DexMappingCache.java','VideoSequentialTiming.java', 'VideoSequentialDecoder.java','VideoTemporalPropagator.java','VideoGenerationCheckpoint.java','WidgetPreferencesCache.java','PluginLookupCache.java','VideoFrameTaskGuard.java')
 
 def replace_once(text,old,new):
     if text.count(old)!=1: raise ValueError(f'Unexpected upstream anchor: {old[:100]!r} ({text.count(old)})')
@@ -249,6 +249,10 @@ def patch_module(s):
     }
 }
 '''
+    anchor='                            BuiltInWallpaperMotion.install(this, classes);'
+    s=replace_once(s,anchor,'                            EditorTransitionBridge.install(this, classes);\n'+anchor)
+    anchor='                                    DexMappingCache.retryAttachContextAsync(preActivity);'
+    s=replace_once(s,anchor,anchor+'\n                                    EditorTransitionBridge.applyNativeOpenTransition(preActivity);')
     return s
 
 def patch_runtime(s):
