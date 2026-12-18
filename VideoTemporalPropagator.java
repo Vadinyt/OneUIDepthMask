@@ -25,7 +25,7 @@ final class VideoTemporalPropagator {
     static final int PROPAGATE_RESIDUAL_MAX = 11;
     static final int PROPAGATE_BLOCK_RESIDUAL_MAX = 22;
     static final double PROPAGATE_MIN_CONFIDENCE = 0.72;
-    static final String ALGO_VERSION = "v060_subject_guarded";
+    static final String ALGO_VERSION = "v061_contour";
 
     enum Decision {
         KEYFRAME_DETECT,
@@ -201,6 +201,13 @@ final class VideoTemporalPropagator {
             return new MotionPlan(Decision.REUSE_EXACT, normal.globalScore, still.max, still.mean(),
                     0, 0, 1.0, "subject_static");
         }
+        // Permit modest interior movement only when a thick band on BOTH sides of
+        // the last detected silhouette is stable. Never propagate from another warp.
+        if (ageUs <= 300_000L && still.mean() <= 10 && still.max <= 96
+                && stableContour(reference, current, region, points)) {
+            return new MotionPlan(Decision.REUSE_EXACT, normal.globalScore, still.max, still.mean(),
+                    0, 0, 1.0 - still.mean() / 48.0, "stable_contour");
+        }
         RegionScore best = still;
         int bestDx = 0, bestDy = 0, second = Integer.MAX_VALUE;
         for (int dy = -SEARCH_RADIUS; dy <= SEARCH_RADIUS; dy++) {
@@ -221,6 +228,29 @@ final class VideoTemporalPropagator {
                     bestDx, bestDy, 1.0 - best.mean() / 48.0, "subject_shift");
         }
         return normal;
+    }
+
+    private static boolean stableContour(int[] ref, int[] cur, boolean[] region, int[] points) {
+        int border = 0, sum = 0, interior = 0, changed = 0;
+        for (int i : points) {
+            int x = i % THUMB_SIDE, y = i / THUMB_SIDE;
+            boolean edge = x < 4 || y < 4 || x >= THUMB_SIDE - 4 || y >= THUMB_SIDE - 4;
+            for (int dy = -4; !edge && dy <= 4; dy++) {
+                for (int dx = -4; dx <= 4; dx++) {
+                    if (!region[i + dy * THUMB_SIDE + dx]) { edge = true; break; }
+                }
+            }
+            int delta = pixelDelta(ref[i], cur[i]);
+            if (edge) {
+                if (delta > 18) return false;
+                sum += delta;
+                border++;
+            } else {
+                interior++;
+                if (delta > 24) changed++;
+            }
+        }
+        return border >= 64 && sum <= 3 * border && interior >= 64 && changed * 10 <= interior;
     }
 
     private static final class RegionScore {

@@ -37,6 +37,7 @@ public final class VideoDepthBroker extends ContentProvider {
         return t;
     });
     private final VideoGenerationState stateMachine = new VideoGenerationState();
+    private final VideoFrameMemo frameMemo = new VideoFrameMemo(8 * 1024 * 1024);
     private final AtomicLong activeJobToken = new AtomicLong();
     private final Map<Long, VideoGenerationCheckpoint.StopReason> cancelReasons = new HashMap<>();
 
@@ -61,6 +62,10 @@ public final class VideoDepthBroker extends ContentProvider {
         return true;
     }
 
+    private boolean interruptedAttempt(File marker, String sha) {
+        return VideoFrameMemo.canRecover(readAttemptReason(marker), new File(directory, sha + ".v059.ckpt").isFile());
+    }
+
     private void recoverStateOnStart() {
         try {
             ensureDirectory();
@@ -69,7 +74,7 @@ public final class VideoDepthBroker extends ContentProvider {
                 File zip = new File(directory, latest + ".zip");
                 File attempt = new File(directory, latest + ".attempt");
                 boolean validPack = verifyOrDeleteCorrupt(zip, latest);
-                stateMachine.recoverFromRestart(latest, validPack, attempt.isFile());
+                stateMachine.recoverFromRestart(latest, validPack, attempt.isFile() && !interruptedAttempt(attempt, latest));
                 Log.i(TAG, "VIDEO_BROKER_RECOVERED state=" + stateMachine.snapshot().state().wireName());
             }
         } catch (RuntimeException ignored) {}
@@ -244,7 +249,7 @@ public final class VideoDepthBroker extends ContentProvider {
                 if (zip.isFile()) {
                     status = "ready";
                     hasPreview = new File(directory, requestedSha + ".preview.png").isFile();
-                } else if (attempt.isFile()) {
+                } else if (attempt.isFile() && !interruptedAttempt(attempt, requestedSha)) {
                     status = "failed";
                 } else if (running == null) {
                     status = "idle";
@@ -416,7 +421,7 @@ public final class VideoDepthBroker extends ContentProvider {
             File target = new File(directory, sha + ".zip");
             File attempt = new File(directory, sha + ".attempt");
             boolean isFailed = !target.isFile() && !sha.equals(running)
-                    && (attempt.isFile() || (activeMatch && (snap.state() == VideoGenerationState.State.FAILED
+                    && ((attempt.isFile() && !interruptedAttempt(attempt, sha)) || (activeMatch && (snap.state() == VideoGenerationState.State.FAILED
                     || snap.state() == VideoGenerationState.State.INVALID_GEOMETRY)));
             String resultStatus;
             String failReason = "";
@@ -530,10 +535,11 @@ public final class VideoDepthBroker extends ContentProvider {
         }
 
         boolean manualRetry = fromEditor && extras != null && extras.getBoolean("manualRetry", false);
+        boolean restartOnce = false;
         if (attempt.isFile() && !manualRetry) {
             String prevReason = readAttemptReason(attempt);
-            boolean interrupted = "in_progress".equals(prevReason)
-                    && new File(directory, arg + ".v059.ckpt").isFile();
+            boolean hasCheckpoint = new File(directory, arg + ".v059.ckpt").isFile();
+            boolean interrupted = VideoFrameMemo.canRecover(prevReason, hasCheckpoint);
             if (!interrupted) {
                 Log.i(TAG, "VIDEO_RETRY_SUPPRESSED sha=" + arg.substring(0, 8) + " reason=" + prevReason);
                 Bundle b = state(fromEditor ? "failed" : "failed_retry_in_editor");
@@ -542,8 +548,9 @@ public final class VideoDepthBroker extends ContentProvider {
                 return b;
             }
             if (allowSubmit) {
-                attempt.delete();
-                Log.i(TAG, "VIDEO_CKPT_RECOVERY_ALLOWED sha=" + arg.substring(0, 8));
+                restartOnce = !hasCheckpoint;
+                Log.i(TAG, "VIDEO_CKPT_RECOVERY_ALLOWED sha=" + arg.substring(0, 8)
+                        + " checkpoint=" + hasCheckpoint);
             }
         }
         if (!allowSubmit) return state("missing");
@@ -553,13 +560,13 @@ public final class VideoDepthBroker extends ContentProvider {
         ParcelFileDescriptor copy = null;
         boolean fdClosed = false;
         try {
-            if (manualRetry) attempt.delete();
+            if (manualRetry || interruptedAttempt(attempt, arg)) attempt.delete();
             if (!attempt.createNewFile()) {
                 fd.close();
                 fdClosed = true;
                 return state("failed_retry_in_editor");
             }
-            writeAttemptReason(attempt, "in_progress");
+            writeAttemptReason(attempt, restartOnce ? "restarted_once" : "in_progress");
             try {
                 copy = ParcelFileDescriptor.dup(fd.getFileDescriptor());
             } finally {
@@ -868,6 +875,10 @@ public final class VideoDepthBroker extends ContentProvider {
             // Mutable state shared across sequential decoder and fallback path.
             final int[][] refState = new int[3][]; // [0]=thumbRef, [1]=refMaskPixels, [2]=propMaskPixels
             final boolean[][] subjectRegion = new boolean[1][];
+            final int[] framePixels = new int[iw * ih];
+            final String backend = detector.getClass().getName();
+            final int[] memoHits = {0};
+            final long[] memoNs = {0};
             final Map<String, Integer> motionReasons = new TreeMap<>();
             final long[] metaState = new long[3];  // [0]=bytes, [1]=recommendedIntervalUs, [2]=refPts
             metaState[0] = bytes;
@@ -1157,11 +1168,27 @@ public final class VideoDepthBroker extends ContentProvider {
                         }
 
                         metaState[1] = VideoFramePolicy.nextIntervalUs(score, VideoFramePolicy.BASE_INTERVAL_US);
-                        countState[5]++;
-                        countState[2]++;
-                        long tDet0 = System.nanoTime();
-                        mask = MaskAlpha.detect(detector, input, "video frame");
-                        timeState[2] += System.nanoTime() - tDet0;
+                        long memoStart = System.nanoTime();
+                        input.getPixels(framePixels, 0, iw, 0, 0, iw, ih);
+                        String pixelKey = frameMemo.key(backend, iw, ih, framePixels);
+                        byte[] prior = frameMemo.get(pixelKey);
+                        if (prior != null) mask = BitmapFactory.decodeByteArray(prior, 0, prior.length);
+                        if (mask != null && (mask.getWidth() != iw || mask.getHeight() != ih || !mask.hasAlpha())) {
+                            mask.recycle();
+                            mask = null;
+                        }
+                        boolean memoHit = mask != null;
+                        memoNs[0] += System.nanoTime() - memoStart;
+                        if (memoHit) {
+                            memoHits[0]++;
+                            countState[3]++;
+                        } else {
+                            countState[5]++;
+                            countState[2]++;
+                            long tDet0 = System.nanoTime();
+                            mask = MaskAlpha.detect(detector, input, "video frame");
+                            timeState[2] += System.nanoTime() - tDet0;
+                        }
                         boolean useful = mask != null && !MaskAlpha.bounds(mask).isEmpty();
                         if (useful && mask.getWidth() == iw && mask.getHeight() == ih && mask.hasAlpha()) {
                             encodedMask = mask;
@@ -1191,10 +1218,11 @@ public final class VideoDepthBroker extends ContentProvider {
                         }
 
                         long tEnc0 = System.nanoTime();
-                        byte[] png = MaskAlpha.encode(encodedMask);
+                        byte[] png = memoHit && useful ? prior : MaskAlpha.encode(encodedMask);
                         timeState[3] += System.nanoTime() - tEnc0;
                         if (png.length < 33 || png.length > VideoMaskPack.MAX_PNG || png[25] != 6)
                             throw new IOException("Invalid alpha PNG");
+                        if (useful && !memoHit) frameMemo.put(pixelKey, png);
                         String digest = DepthStorage.hash(png);
                         Integer index = seen.get(digest);
                         boolean isNewMask = (index == null);
@@ -1360,6 +1388,7 @@ public final class VideoDepthBroker extends ContentProvider {
                         + " hwAccel=" + benchHwAccel
                         + " decoderInitMs=" + (benchDecoderInitNs / 1_000_000L)
                         + " decodeMs=" + (benchDecodeNs / 1_000_000L)
+                        + " memoHits=" + memoHits[0] + " memoMs=" + memoNs[0] / 1_000_000L
                         + " detectorInitMs=n/a"
                         + " detectMs=" + (benchDetectNs / 1_000_000L)
                         + " motionMs=" + (benchMotionNs / 1_000_000L)
